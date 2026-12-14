@@ -1,6 +1,7 @@
+// Everything is in init, so this runs once and inbound nodes pass through untouched.
 init {
     $ipapiAdminLib = $lib.import(slib.ipapi.admin)
-}
 
-$prefix = $ipapiAdminLib.setTagPrefix($cmdopts.prefix)
-$lib.print(`slib.ipapi will tag IPs with #{$prefix}.hosting, #{$prefix}.mobile, and #{$prefix}.proxy.`)
+    $prefix = $ipapiAdminLib.setTagPrefix($cmdopts.prefix)
+    $lib.print(`slib.ipapi will tag IPs with #{$prefix}.hosting, #{$prefix}.mobile, and #{$prefix}.proxy.`)
+}

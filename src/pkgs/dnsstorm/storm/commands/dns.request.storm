@@ -1,16 +1,16 @@
 init {
     $dnslib = $lib.import(slib.dns.request.lib)
-    // TODO - cast query to an inet:fqdn (or an inet:ipv4 for ptr?) so we can error on bad input
     $queryOpt = $cmdopts.query
-    // TODO - validate type on init
-    $typeOpt = $cmdopts.type
+    // DNS record types aren't case sensitive.
+    $typeOpt = $cmdopts.type.upper()
 }
+
+// --query isn't meant to accept inbound nodes, so they're all dropped here. That leaves the
+// pipeline empty, so the --query request below is made exactly once, not once per inbound node.
+if ( $queryOpt != '' ) { spin }
 
 // Use the value in --query if it is passed
 if ( $queryOpt != '' ) {
-    // We spin when --query is used because this isn't meant to accept inbound nodes.
-    | spin |
-
     // TODO - Make the yields optional
     for $answer in $dnslib.doQuery($queryOpt, type=$typeOpt) {
         yield $answer
@@ -20,7 +20,13 @@ else {
     $query = ''
 
     switch $node.form() {
+        // repr() not value() - a PTR query needs the printable address, not inet:ipv4's int.
         "inet:ipv4": {
+            if ($typeOpt = 'PTR') {
+                $query = $node.repr()
+            }
+        }
+        "inet:ipv6": {
             if ($typeOpt = 'PTR') {
                 $query = $node.repr()
             }

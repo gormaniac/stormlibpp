@@ -77,7 +77,7 @@ function _header(headers, name) {
 // not a number.
 function _ttl(headers) {
     $valu = $_header($headers, "X-Ttl")
-    if ($valu != null and $lib.regex.matches('^[0-9]+(\.[0-9]+)?$', $valu)) {
+    if ($valu != null and $lib.regex.matches('^[0-9]+(\.[0-9]+)?\Z', $valu)) {
         $parts = $valu.split(".")
         $millis = ($_dec($parts.0) * 1000)
         if ($lib.len($parts) > 1) {
@@ -95,14 +95,36 @@ function _rlKey(kind) {
 }
 
 
+// Sleep for a number of millis.
+function _sleep(millis) {
+    if ($millis > 0) {
+        $lib.time.sleep(`{($millis / 1000)}.{$lib.cast(str, ($millis % 1000)).rjust(3, "0")}`)
+    }
+}
+
 // Sleep until an endpoint's rate limit window resets, if a request used it up.
 function _wait(kind) {
     $until = $lib.globals.get($_rlKey($kind))  // noqa: R005
     if ($until = null) { return() }
-    $delta = ($until - $lib.time.now())
-    if ($delta > 0) {
-        $lib.time.sleep(`{($delta / 1000)}.{$lib.cast(str, ($delta % 1000)).rjust(3, "0")}`)
-    }
+    $_sleep(($until - $lib.time.now()))
+}
+
+// The IP address to query ip-api.com for: ipaddr as a normalized IPv4 or IPv6 address, or
+// (null) if it isn't one. Only IP addresses are ever sent: ip-api.com answers an empty query
+// with the requester's own IP (the Cortex's egress IP), and a domain name by resolving it.
+function _ipText(ipaddr) {
+    // Not ints: inet:ipv4 would take them as an address.
+    if ($lib.vars.type($ipaddr) != "str") { return() }
+
+    // IPv4 first, inet:ipv6 takes IPv4 strings too (as ::ffff:x.x.x.x).
+    ($ok, $norm) = $lib.trycast(inet:ipv4, $ipaddr)
+    if $ok { return($lib.model.type(inet:ipv4).repr($norm)) }
+
+    // inet:ipv6 allows a scope (ex. "fe80::1%eth0"), which could hold URL syntax.
+    ($ok, $norm) = $lib.trycast(inet:ipv6, $ipaddr)
+    if ($ok and $lib.regex.matches('^[0-9a-f:.]+\Z', $norm)) { return($norm) }
+
+    return()
 }
 
 // The URL for an endpoint path (ex. "/json/8.8.8.8" or "/batch"), with the key if there is one.
@@ -110,16 +132,21 @@ function _url(path, apikey) {
     $base = $lib.globals.get("slib:ipapi:url")  // noqa: R005
     if $apikey {
         if (not $base) { $base = $proUrl }
-        return(`{$base}{$path}?key={$apikey}&fields={$fields}`)
+        // Encoded, a key with URL syntax in it (ex. "&" or "#") would change the request.
+        return(`{$base}{$path}?key={$lib.inet.http.urlencode($apikey)}&fields={$fields}`)
     }
     if (not $base) { $base = $freeUrl }
     return(`{$base}{$path}?fields={$fields}`)
 }
 
-// Remove an API key from text, so it never ends up in a warning.
+// Remove an API key from text, so it never ends up in a warning. The key is in the request's
+// URL (which errors can quote) URL encoded, so that form of it is removed too.
 function _scrub(text, apikey) {
     $text = $lib.cast(str, $text)
-    if $apikey { $text = $text.replace($apikey, "<apikey>") }
+    if $apikey {
+        $text = $text.replace($apikey, "<apikey>")
+        $text = $text.replace($lib.inet.http.urlencode($apikey), "<apikey>")
+    }
     return($text)
 }
 
@@ -171,7 +198,8 @@ function _toRetn(ipaddr, data) {
 function _request(kind, path, apikey, desc, body=(null)) {
     $okPath = (false)
     if ($kind = "json" and $lib.vars.type($path) = "str") {
-        $okPath = $lib.regex.matches('^/json/[0-9A-Fa-f:.]+$', $path)
+        // \Z not $, which also matches before a newline at the end of the path.
+        $okPath = $lib.regex.matches('^/json/[0-9A-Fa-f:.]+\Z', $path)
     } elif ($kind = "batch") {
         $okPath = ($path = "/batch")
     }
@@ -192,6 +220,17 @@ function _request(kind, path, apikey, desc, body=(null)) {
             $resp = $lib.inet.http.get($url, timeout=$timeout)
         } else {
             $resp = $lib.inet.http.post($url, json=$body, timeout=$timeout)
+        }
+
+        if ($resp.code = 429 and $apikey) {
+            // A key's limit is its own, not the free endpoints' limit that every query on the
+            // Cortex shares. So only this request waits, and the shared window isn't touched.
+            if ($tries >= $maxRetries) {
+                return($_fail(`ip-api.com is still rate limiting requests after {$maxRetries} retries, gave up querying for {$desc}`))
+            }
+            $tries = ($tries + 1)
+            $_sleep($_ttl($resp.headers))
+            continue
         }
 
         if ($resp.code = 429) {
@@ -218,7 +257,7 @@ function _request(kind, path, apikey, desc, body=(null)) {
 
         if (not $apikey) {
             $left = $_header($resp.headers, "X-Rl")
-            if ($left != null and $lib.regex.matches('^[0-9]+$', $left) and $_dec($left) <= 0) {
+            if ($left != null and $lib.regex.matches('^[0-9]+\Z', $left) and $_dec($left) <= 0) {
                 $until = ($lib.time.now() + $_ttl($resp.headers))
                 $current = $lib.globals.get($rlKey)  // noqa: R005
                 if ($current = null or $until > $current) { $lib.globals.set($rlKey, $until) }  // noqa: R005
@@ -239,19 +278,25 @@ function _request(kind, path, apikey, desc, body=(null)) {
 // result, with its "as" field as "as_" and parsed into "asnum" and "asorg".
 // apikey is the caller's own pro key, the global key is used when it's (null).
 function query(ipaddr, apikey=(null)) {
+    $ipText = $_ipText($ipaddr)
+    if ($ipText = null) {
+        return($_fail(`ip-api.com can only be queried for an IPv4 or IPv6 address, not: {$ipaddr}`))
+    }
+
     // The global key is read here, never returned, and only sent to the fixed /json path.
     if (not $apikey) {
         $vault = $lib.vault.bytype($vaultType, scope=global)
         if ($vault and $vault.secrets) { $apikey = $vault.secrets.apikey }
     }
-    $retn = $_request(json, `/json/{$ipaddr}`, $apikey, $ipaddr)
+    $retn = $_request(json, `/json/{$ipText}`, $apikey, $ipaddr)
     if (not $retn.status) { return($retn) }
     return($_toRetn($ipaddr, $retn.data))
 }
 
 // Query ip-api.com for many IP addresses with its /batch endpoint, batchSize IPs per request.
 // Returns {"status", "mesg", "data"}: data has one query() style result per IP, in order. A
-// request that fails entirely fails each of its IPs with the request's error.
+// request that fails entirely fails each of its IPs with the request's error. A string that
+// isn't an IP address fails without being sent, see _ipText().
 function queryBatch(ipaddrs, apikey=(null)) {
     if ($lib.vars.type($ipaddrs) != "list") {
         return($_fail("queryBatch requires a list of IP address strings"))
@@ -268,11 +313,25 @@ function queryBatch(ipaddrs, apikey=(null)) {
         if ($vault and $vault.secrets) { $apikey = $vault.secrets.apikey }
     }
 
+    // The IP addresses to send, and for each of ipaddrs its place in them, or -1 if it isn't one.
+    $queries = ([])
+    $slots = ([])
+    for $ipaddr in $ipaddrs {
+        $ipText = $_ipText($ipaddr)
+        if ($ipText = null) {
+            $slots.append((-1))
+        } else {
+            $slots.append($lib.len($queries))
+            $queries.append($ipText)
+        }
+    }
+
+    // The result of each of the queries.
     $retns = ([])
     $start = (0)
-    $total = $lib.len($ipaddrs)
+    $total = $lib.len($queries)
     while ($start < $total) {
-        $chunk = $ipaddrs.slice($start, ($start + $batchSize))
+        $chunk = $queries.slice($start, ($start + $batchSize))
         $desc = `{$lib.len($chunk)} IP addresses ({$chunk.0}, ...)`
 
         $retn = $_request(batch, "/batch", $apikey, $desc, body=$chunk)
@@ -295,5 +354,18 @@ function queryBatch(ipaddrs, apikey=(null)) {
         $start = ($start + $batchSize)
     }
 
-    return(({"status": (true), "mesg": `Batch queried ip-api.com for {$total} IP addresses`, "data": $retns}))
+    // One result for each of ipaddrs, in its order.
+    $data = ([])
+    $i = (0)
+    for $ipaddr in $ipaddrs {
+        $slot = $slots.$i
+        if ($slot < 0) {
+            $data.append($_fail(`ip-api.com can only be queried for an IPv4 or IPv6 address, not: {$ipaddr}`))
+        } else {
+            $data.append($retns.$slot)
+        }
+        $i = ($i + 1)
+    }
+
+    return(({"status": (true), "mesg": `Batch queried ip-api.com for {$total} IP addresses`, "data": $data}))
 }

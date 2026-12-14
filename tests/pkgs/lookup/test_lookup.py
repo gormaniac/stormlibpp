@@ -69,6 +69,31 @@ class LookupTest(s_test.StormPkgTest):
             assert [m[1] for m in msgs if m[0] == "node"] == []
             self.stormHasNoWarnErr(msgs)
 
+    async def test_lookup_read_only_cidr(self):
+        """--read-only with a CIDR block only finds its inet:cidr4, never an IP that's in it."""
+
+        async with self.getTestCore() as core:
+            await core.nodes("[ inet:ipv4=1.1.1.5 inet:ipv4=1.1.1.9 ]")
+
+            # The block has no inet:cidr4 node. (This used to yield inet:ipv4=1.1.1.5.)
+            msgs = await core.stormlist('lookup --read-only "1.1.1.0/24"')
+            self.stormHasNoWarnErr(msgs)
+            self.eq([], [m[1][0] for m in msgs if m[0] == "node"])
+            self.len(0, await core.nodes("inet:cidr4"))
+
+            # IPs are still found, alone and next to a block.
+            msgs = await core.stormlist('lookup --read-only 1.1.1.9 "1.1.1.0/24" 1.1.1.5')
+            self.stormHasNoWarnErr(msgs)
+            self.eq([("inet:ipv4", 0x01010109), ("inet:ipv4", 0x01010105)], [m[1][0] for m in msgs if m[0] == "node"])
+
+            # Without --read-only the inet:cidr4 is made, and then --read-only finds it.
+            msgs = await core.stormlist('lookup "1.1.1.0/24"')
+            self.eq([("inet:cidr4", "1.1.1.0/24")], [m[1][0] for m in msgs if m[0] == "node"])
+            for item in ("1.1.1.0/24", "1.1.1.77/24"):
+                msgs = await core.stormlist("lookup --read-only $item", opts={"vars": {"item": item}})
+                self.stormHasNoWarnErr(msgs)
+                self.eq([("inet:cidr4", "1.1.1.0/24")], [m[1][0] for m in msgs if m[0] == "node"])
+
     async def test_lookup_read_only(self):
         """Test the --read-only flag."""
 

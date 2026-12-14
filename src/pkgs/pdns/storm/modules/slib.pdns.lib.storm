@@ -8,6 +8,15 @@ $privSep = $lib.import(slib.pdns.privsep)
 // The meta:source made by the package's onload.
 $srcGuid = "696c119cb73c4a079a2865108c96668a"
 
+// The meta:source node. The onload makes it in the default view, so it's made here if the
+// view the lookup runs in can't see it (ex. a view that isn't a fork of the default view).
+function sourceNode() {
+    meta:source=$srcGuid
+    return($node)
+    [ meta:source=$srcGuid :name="circl.lu passive dns" :url=https://www.circl.lu/services/passive-dns/ ]
+    return($node)
+}
+
 // The rrtypes modelRecord() knows how to model.
 $rrTypes = ("A", "AAAA", "CNAME", "MX", "NS", "SOA", "TXT")
 
@@ -28,6 +37,8 @@ function soaEmail(rname) {
 // Model one COF record from request(). Returns the inet:dns:* node made, or null if the
 // rrtype isn't supported or a value isn't valid (ex. a wildcard name like "*.example.com").
 function modelRecord(record) {
+    if ($lib.vars.type($record.rdata) != "str" or $lib.vars.type($record.rrname) != "str") { return((null)) }
+
     $owner = $record.rdata.rstrip(".")
     $valu = $record.rrname
 
@@ -51,11 +62,12 @@ function modelRecord(record) {
         if (not $ok) { return((null)) }
     }
 
-    [
-        *$form=$ndef
-        .seen=($lib.time.fromunix($record.time_first), $lib.time.fromunix($record.time_last))
-        <(seen)+ { meta:source=$srcGuid }
-    ]
+    [ *$form=$ndef <(seen)+ { yield $sourceNode() } ]
+
+    // CIRCL's times are epoch seconds. A record without them is still modeled, without a .seen.
+    if ($record.time_first != null and $record.time_last != null) {
+        [ .seen?=($lib.time.fromunix($record.time_first), $lib.time.fromunix($record.time_last)) ]
+    }
 
     // Records that only differ by case (ex. "cpAb.circl.lu" and "cpab.circl.lu") are the same
     // node, so CIRCL's count and times are kept per record, keyed by its raw "<rdata> <rrname>".

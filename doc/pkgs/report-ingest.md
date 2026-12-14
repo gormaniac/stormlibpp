@@ -10,6 +10,8 @@ This tool is barebones, it passes all returned contents to the "$lib.scrape" API
 
 This tool also does not save the contents of the HTML to the graph, if an Axon is available raw bytes are stored there.
 
+A response that isn't UTF-8 text (ex. a PDF) is still modeled and stored in the Axon, but it isn't scraped, and a warning says so.
+
 All requests are made directly from the Cortex, without a proxy. DO NOT query untrustworthy infrastructure with this tool.
 
 ## Examples

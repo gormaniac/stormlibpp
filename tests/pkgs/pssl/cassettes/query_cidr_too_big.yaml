@@ -3,7 +3,7 @@ interactions:
     body: null
     headers: {}
     method: GET
-    uri: https://www.circl.lu/v2pssl/query/172.228.24.0/20
+    uri: https://www.circl.lu/v2pssl/query/172.228.16.0/20
   response:
     body:
       string: Maximum CIDR block size reached >/23

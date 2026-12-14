@@ -1,5 +1,5 @@
 name: slib.pssl
-version: 0.1.0
+version: 0.2.0
 guid: deb77e17fa2e4725ac03419c2c0da5d0
 
 synapse_version: ">=2.207.0,<3.0.0"
@@ -23,10 +23,12 @@ depends:
       version: ">=0.2.0,<1.0.0"
       desc: slib.pssl parses the certificates from CIRCL with slib.utils.x509.
 
-# Runs every time the package loads.
+# Runs every time the package loads. migrateAuth() moves credentials saved by slib.pssl 0.1.0
+# (in $lib.globals) into the vault, and does nothing once they're gone.
 onload: |
   [ meta:source=7aa991399fab4171a80682a69a1a8d54 :name="circl.lu passive ssl" :url=https://www.circl.lu/services/passive-ssl/ ]
-  | spin
+  | spin |
+  $lib.import(slib.pssl.lib.admin).migrateAuth()
 
 perms:
   - perm: [ slib, pssl, admin ]
@@ -84,6 +86,14 @@ commands:
           action: store_true
           help: Also fetch and model the full certificate of every SHA1 found.
 
+      - - --max-fetch
+        - type: int
+          default: 500
+          help: |
+            The most certificates one lookup fetches when --fetch is used, 0 for no limit.
+
+            Each fetch is a request to CIRCL, and a CIDR block can have thousands of certificates.
+
       - - --yield
         - default: false
           action: store_true
@@ -107,9 +117,20 @@ commands:
 
       Request access from CIRCL at https://www.circl.lu/contact/.
 
+      The credentials are stored together as the secrets of a global scoped Synapse vault of
+      type "pssl", which only slib.pssl's privileged module reads. Prints whether credentials
+      are set when run without arguments.
+
+      Storm queries are logged, and a password typed into one is logged with it. Pass the
+      credentials as Storm variables (the "vars" of the Storm opts) instead, so only the
+      variable names are in the query.
+
       Examples:
 
-        // Set the credentials.
+        // Set the credentials, with opts of {"vars": {"user": "...", "passwd": "..."}}.
+        slib.pssl.admin.key $user $passwd
+
+        // Set the credentials. The password ends up in the Storm query log.
         slib.pssl.admin.key myuser mypassword
 
         // Remove the credentials.
@@ -120,13 +141,13 @@ commands:
         - type: str
           default: ''
           nargs: '?'
-          help: The CIRCL Passive SSL username.
+          help: The CIRCL Passive SSL username, which can't have a ":" in it.
 
       - - password
         - type: str
           default: ''
           nargs: '?'
-          help: The CIRCL Passive SSL password.
+          help: The CIRCL Passive SSL password. Pass it as a Storm variable to keep it out of query logs.
 
       - - --clear
         - default: false

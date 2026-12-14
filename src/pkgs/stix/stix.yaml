@@ -1,5 +1,5 @@
 name: stormlibpp-stix
-version: 0.2.0
+version: 0.2.1
 guid: ebe2e7b2bcdf4a8a9456934474b3e63d
 
 synapse_version: ">=2.162.0,<3.0.0"
@@ -41,12 +41,18 @@ commands:
       - - --url
         - type: str
           default: ""
-          help: A URL pointing to a STIX bundle JSON.
+          help: |
+            A URL pointing to a STIX bundle JSON.
+
+            Ignores any nodes in the pipeline, the bundle is ingested once.
 
       - - --obj
         - type: data
           default: {}
-          help: A data object containing a STIX bundle.
+          help: |
+            A data object containing a STIX bundle.
+
+            Ignores any nodes in the pipeline, the bundle is ingested once.
 
       - - --yield
         - type: bool

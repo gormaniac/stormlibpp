@@ -1,0 +1,85 @@
+// slib.ipinfo.privsep - Privileged (asroot) code for ipinfo: the ipinfo.io Lite API request.
+//
+// Runs asroot (gated by the slib.ipinfo.user perm) so users can make requests with the global
+// ipinfo.io token ($lib.globals "slib:ipinfo:token") without perms on globals, and without
+// being able to read it. Modeling is in slib.ipinfo.lib.
+//
+// GET https://api.ipinfo.io/lite/<ip>, with an "Authorization: Bearer <token>" header:
+//
+//   {"ip": "8.8.8.8", "asn": "AS15169", "as_name": "Google LLC", "as_domain": "google.com",
+//    "country_code": "US", "country": "United States", "continent_code": "NA",
+//    "continent": "North America"}
+//
+// NOTE: $lib.globals.get is the only global var API in Synapse 2.x, this package requires
+// Synapse <3.0.0 (see synapse_version), so R005 is ignored here.
+
+$url = "https://api.ipinfo.io/lite"
+$tokenKey = "slib:ipinfo:token"
+
+function _fail(mesg) {
+    return(({"status": (false), "mesg": $mesg, "data": (null)}))
+}
+
+// The IP address to query ipinfo.io for: ip as a normalized IPv4 or IPv6 address, or (null) if
+// it isn't one.
+//
+// The address goes in the path of a request that has the token, and every slib.ipinfo.user
+// can call query(). So only a normalized address is ever sent, never the caller's text: text
+// like "../x" or "8.8.8.8?y" could otherwise reach other ipinfo.io endpoints with the token
+// (and "", or "me", is the Cortex's own IP).
+function _ipText(ip) {
+    // Not ints: inet:ipv4 would take them as an address.
+    if ($lib.vars.type($ip) != "str") { return() }
+
+    // IPv4 first, inet:ipv6 takes IPv4 strings too (as ::ffff:x.x.x.x).
+    ($ok, $norm) = $lib.trycast(inet:ipv4, $ip)
+    if $ok { return($lib.model.type(inet:ipv4).repr($norm)) }
+
+    // inet:ipv6 allows a scope (ex. "fe80::1%eth0"), which could hold URL syntax.
+    ($ok, $norm) = $lib.trycast(inet:ipv6, $ip)
+    if ($ok and $lib.regex.matches('^[0-9a-f:.]+$', $norm)) { return($norm) }
+
+    return()
+}
+
+// Query the ipinfo.io Lite API for an IP address. Returns {"status", "mesg", "data"}, data is
+// ipinfo.io's JSON response.
+//
+// token is the caller's own ipinfo.io token, the global token is used when it's (null). The
+// global token is only read here, never returned, and only sent to ipinfo.io.
+//
+// Raises NeedConfValu if there's no token.
+function query(ip, token=(null)) {
+    if (not $token) { $token = $lib.globals.get($tokenKey) }  // noqa: R005
+    if (not $token) {
+        $lib.raise(NeedConfValu, "No IpInfo API token named 'slib:ipinfo:token' was found in the user or system config.")
+    }
+
+    $query = $_ipText($ip)
+    if ($query = null) {
+        return($_fail(`The IpInfo API can only be queried for an IPv4 or IPv6 address, not: {$ip}`))
+    }
+
+    $headers = ({"Authorization": `Bearer {$token}`})
+
+    // Redirects aren't followed, they'd take the request (and maybe the token) elsewhere.
+    $resp = $lib.inet.http.get(`{$url}/{$query}`, headers=$headers, allow_redirects=(false))
+
+    if ($resp.code = -1) {
+        return($_fail(`An exception occurred querying the IpInfo API for "{$query}": {$resp.reason}`))
+    }
+    if ($resp.code != 200) {
+        return($_fail(`An HTTP error was returned by the IpInfo API for "{$query}": {$resp.code}`))
+    }
+
+    try {
+        $data = $resp.json()
+    } catch * as err {
+        return($_fail(`The IpInfo API returned invalid JSON for "{$query}": {$err.mesg}`))
+    }
+    if ($lib.vars.type($data) != "dict") {
+        return($_fail(`The IpInfo API returned a {$lib.vars.type($data)} instead of a dict for "{$query}"`))
+    }
+
+    return(({"status": (true), "mesg": `Successfully queried the IpInfo API for: {$query}`, "data": $data}))
+}

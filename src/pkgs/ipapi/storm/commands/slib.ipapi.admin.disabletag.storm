@@ -1,5 +1,6 @@
+// Everything is in init, so this runs once and inbound nodes pass through untouched.
 init {
     $ipapiAdminLib = $lib.import(slib.ipapi.admin)
-}
 
-$ipapiAdminLib.disableTagPrefix()
+    $ipapiAdminLib.disableTagPrefix()
+}

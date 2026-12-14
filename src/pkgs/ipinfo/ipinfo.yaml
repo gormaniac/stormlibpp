@@ -1,5 +1,5 @@
 name: ipinfo
-version: 0.1.3
+version: 0.2.0
 guid: dc7758a3c88f1a77f89bd9dd39791026
 
 synapse_version: ">=2.207.0,<3.0.0"
@@ -21,17 +21,34 @@ depends:
   requires:
     - name: slib.utils
       version: ">=0.2.0,<1.0.0"
-      desc: ipinfo reads its token with slib.utils and models ASNs with slib.utils.inet.
+      desc: ipinfo models ASNs with slib.utils.inet.
+
+perms:
+  - perm: [ slib, ipinfo, user ]
+    gate: cortex
+    desc: Allows a user to query the IpInfo.io Lite API with the slib.ipinfo command and the slib.ipinfo.lib module.
 
 modules:
+  # Modeling runs as the calling user, so it needs the user's node edit perms.
   - name: slib.ipinfo.lib
+    perms:
+        - [ slib, ipinfo, user ]
+  # asroot so users can make requests with the global ipinfo.io token without being able to read it.
+  - name: slib.ipinfo.privsep
+    asroot:perms:
+        - [ slib, ipinfo, user ]
 
 commands:
   - name: slib.ipinfo
+    perms:
+        - [ slib, ipinfo, user ]
     descr: |
       Query the IpInfo.io Lite API for information about the input IP addresses.
 
-      Yields inet:ipv4 nodes.
+      Yields inet:ipv4 and inet:ipv6 nodes. Nodes of other forms are passed through with a warning.
+
+      Uses your own ipinfo.io token (your "slib:ipinfo:token" user var) if you've set one,
+      otherwise the global token (the "slib:ipinfo:token" global var).
 
       Examples:
 
@@ -46,6 +63,13 @@ commands:
         - type: str
           default: ''
           help: |
-            An IP address string to query for.
+            An IPv4 or IPv6 address string to query for.
 
             Ignores any nodes in the pipeline and uses only the string passed to this arg.
+            Warns, without querying, if the string is not a valid IP address.
+
+    cmdinputs:
+      - form: inet:ipv4
+        help: IPs to query ipinfo.io for (ignored when --query is used).
+      - form: inet:ipv6
+        help: IPs to query ipinfo.io for (ignored when --query is used).

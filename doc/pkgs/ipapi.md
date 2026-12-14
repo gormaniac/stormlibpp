@@ -46,6 +46,13 @@ The pro endpoints (`https://pro.ip-api.com`) have no rate limit and allow commer
 Run either without arguments to see whether a key is set. Without any key, the free endpoints
 are used. Cortex admins and vault editors can read the global key, plain users can't.
 
+Storm queries are logged, so a key typed into a query ends up in the Cortex's query log. Pass
+the key as a Storm variable instead (ex. `slib.ipapi.admin.apikey $apikey` with Storm opts of
+`{"vars": {"apikey": "..."}}`), so only the variable's name is in the query text.
+
+A rate limited (HTTP 429) request made with a key waits and retries by itself. It doesn't
+start the rate limit window that requests to the free endpoints share.
+
 ## Permissions
 
 | Permission | Grants |
@@ -101,6 +108,10 @@ When ip-api.com reports an IP as one of these, the IP node is tagged with the ta
 | `#<prefix>.hosting` | `hosting` - a hosting, colocated, or data center IP. |
 | `#<prefix>.mobile` | `mobile` - a mobile (cellular) connection. |
 | `#<prefix>.proxy` | `proxy` - a proxy, VPN, or Tor exit address. |
+
+Each tag has a time interval: the times ip-api.com reported it. Every query that still reports
+it stretches the interval to the time of the query. When a later query no longer reports it,
+the tag is removed (the user needs the perm to remove the tag when there is one to remove).
 
 If tags are enabled but the prefix is missing or invalid, `slib.ipapi.query` warns and still
 models the results, just without tags. The package's onload sets the defaults only when they're

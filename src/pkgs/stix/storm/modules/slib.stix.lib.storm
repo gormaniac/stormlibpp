@@ -8,7 +8,11 @@ function pullConfig(url=$importConfigUrl) {
         if $lib.debug { $lib.print(`HTTP Error: {$resp.err}`) }
         $lib.raise(Error, "Could not pull the STIX import config!")
     } else {
-        $conf = $lib.json.load($resp.body)
+        try {
+            $conf = $lib.json.load($resp.body)
+        } catch * as err {
+            $lib.raise(Error, `The STIX import config from "{$url}" is not valid JSON: {$err.mesg}`)
+        }
     }
     return($conf)
 }

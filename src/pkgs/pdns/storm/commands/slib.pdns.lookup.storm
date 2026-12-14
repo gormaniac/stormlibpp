@@ -11,12 +11,13 @@ init {
     $maxpages = $cmdopts.max_pages
 }
 
+// --query isn't meant to accept inbound nodes, so they're all dropped here. That leaves the
+// pipeline empty, so the --query lookup below runs exactly once, not once per inbound node.
+if ($queryOpt != '') { spin }
+
 // Use the value in --query if it is passed. This branch must not reference $node at all -
 // that would make it non-runtsafe and the command would never run without inbound nodes.
 if ($queryOpt != '') {
-    // We spin when --query is used because this isn't meant to accept inbound nodes.
-    | spin |
-
     divert $cmdopts.yield $pdnslib.lookup($queryOpt, rrtype=$rrtype, active=$active, pagesize=$pagesize, maxpages=$maxpages)
 }
 else {

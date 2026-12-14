@@ -15,8 +15,8 @@
 //      inet:url
 //      file:path
 //
-// Because both inet:server and inet:urlfile are supported, and in that order, it is
-// impossible for this function to return an inet:urlfile with the protocol tcp.
+// Because both inet:server and inet:url are supported, and in that order, it is
+// impossible for this function to return an inet:url with the protocol tcp.
 //
 // Args
 //   - $item (str or comp): The item to use as a primary value when creating a node.
@@ -54,8 +54,20 @@ function lookupOrCreate(item) {
     return ( $node )
 }
 
+// The inet:cidr4 node of a CIDR block, or null if it doesn't exist.
+function _cidrOnly(cidr) {
+    inet:cidr4=$cidr
+    return($node)
+}
+
 // A version of lookupOrCreate that doesn't create nodes
 function lookupOnly(item) {
+    // A CIDR block is only ever its inet:cidr4 node. 'inet:ipv4?="1.1.1.0/24"' lifts every
+    // inet:ipv4 in the block, so without this a block with no inet:cidr4 node would return
+    // whichever of its IPs was lifted first.
+    ($isCidr, $cidr) = $lib.trycast(inet:cidr4, $item)
+    if $isCidr { return($_cidrOnly($cidr)) }
+
     hash:md5?=$item
     hash:sha1?=$item
     hash:sha256?=$item

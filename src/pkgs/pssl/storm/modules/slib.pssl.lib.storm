@@ -14,6 +14,15 @@ $srcGuid = "7aa991399fab4171a80682a69a1a8d54"
 
 $msPerDay = (86400000)
 
+// The meta:source node. The onload makes it in the default view, so it's made here if the
+// view the lookup runs in can't see it (ex. a view that isn't a fork of the default view).
+function sourceNode() {
+    meta:source=$srcGuid
+    return($node)
+    [ meta:source=$srcGuid :name="circl.lu passive ssl" :url=https://www.circl.lu/services/passive-ssl/ ]
+    return($node)
+}
+
 // The certificates seen on an IPv4 address or CIDR block (/23 to /32).
 function query(valu) {
     return($privSep.query($valu))
@@ -34,7 +43,7 @@ function cfetch(sha1) {
 // subject (CIRCL's subject string) is only set if the cert has no :subject - a fetched cert's
 // :subject (the RFC 4514 DN) is never overwritten.
 function certNode(sha1, subject=(null)) {
-    [ crypto:x509:cert=({"sha1": $sha1}) <(seen)+ { meta:source=$srcGuid } ]
+    [ crypto:x509:cert=({"sha1": $sha1}) <(seen)+ { yield $sourceNode() } ]
     if ($subject and not :subject) { [ :subject=$subject ] }
     return($node)
 }
@@ -46,7 +55,7 @@ function serverCert(ip, cert) {
     } else {
         $server = `tcp://{$ip}`
     }
-    [ inet:tls:servercert=($server, $cert) <(seen)+ { meta:source=$srcGuid } ]
+    [ inet:tls:servercert=($server, $cert) <(seen)+ { yield $sourceNode() } ]
     return($node)
 }
 
@@ -163,7 +172,7 @@ function modelCfetch(data, sha1) {
 }
 
 // Look up valu (an IPv4 address, CIDR block, or certificate SHA1) and emit the nodes made.
-function _lookup(valu, fetch) {
+function _lookup(valu, fetch, maxfetch) {
     ($isSha1, $sha1) = $lib.trycast(hash:sha1, $valu)
     if $isSha1 {
         $retn = $cquery($sha1)
@@ -188,7 +197,14 @@ function _lookup(valu, fetch) {
 
     if (not $fetch) { stop }
 
+    // Each fetch is a request to CIRCL, and a CIDR block can have thousands of certificates.
+    $fetched = (0)
     for ($certsha1, $_) in $sha1s {
+        if ($maxfetch > 0 and $fetched >= $maxfetch) {
+            $lib.warn(`Stopped after fetching {$fetched} of the {$lib.len($sha1s)} certificates CIRCL Passive SSL found for {$valu}, use --max-fetch to get more.`)
+            break
+        }
+        $fetched = ($fetched + 1)
         $retn = $cfetch($certsha1)
         if (not $retn.status) {
             $lib.warn($retn.mesg)
@@ -201,9 +217,9 @@ function _lookup(valu, fetch) {
 
 // Look up valu (an IPv4 address, CIDR block, or certificate SHA1) in CIRCL Passive SSL and
 // model the results. Yields an inet:tls:servercert for each IP/cert pair, and with fetch, a
-// crypto:x509:cert for each certificate fetched.
+// crypto:x509:cert for each certificate fetched, at most maxfetch of them (0 for no limit).
 //
 // This yields nodes (it has no emit or return) so it can be used with divert.
-function lookup(valu, fetch=(false)) {
-    for $pnode in $_lookup($valu, $fetch) { yield $pnode }
+function lookup(valu, fetch=(false), maxfetch=(500)) {
+    for $pnode in $_lookup($valu, $fetch, $maxfetch) { yield $pnode }
 }

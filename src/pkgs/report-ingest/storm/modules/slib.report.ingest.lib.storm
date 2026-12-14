@@ -21,10 +21,14 @@ function createMediaNews(urlNode, fileNode) {
 }
 
 function createFileBytes(respBody) {
+    // If the bytes can't be saved to the Axon (ex. there isn't one, or the user isn't allowed
+    // to upload to it) the file:bytes is still made, from the SHA256 alone.
+    // NOTE: "catch *" - "catch Error" only catches an error that is named Error.
     try {
         ($size, $sha256) = $lib.axon.put($respBody)
     }
-    catch Error as err {
+    catch * as err {
+        if $lib.debug { $lib.print(`Could not save the report to the Axon: {$err.mesg}`) }
         $size=$lib.null
         $sha256=$lib.crypto.hashes.sha256($respBody)
     }
@@ -36,6 +40,17 @@ function createFileBytes(respBody) {
         :sha256=$sha256
     ]
     return($node)
+}
+
+// Whether the response body is text that can be scraped.
+function isText(respBody) {
+    try {
+        $respBody.decode()
+        return($lib.true)
+    }
+    catch * as err {
+        return($lib.false)
+    }
 }
 
 function scrapeRespBody(respBody) {
@@ -50,7 +65,11 @@ function ingestReport(urlNode, scrape=$lib.false, refs=$lib.false) {
     $respBody = $doReportRequest($urlNode.value())
     $fileBytes = $createFileBytes($respBody)
     $mediaNews = $createMediaNews($urlNode, $fileBytes)
-    if $scrape {
+    if ($scrape and not $isText($respBody)) {
+        // ex. a PDF. The media:news and file:bytes are still made, and yielded.
+        $lib.warn(`The report URL "{$urlNode.value()}" did not return UTF-8 text, so it was not scraped.`)
+    }
+    elif $scrape {
         yield $scrapeRespBody($respBody)
         if $refs {
             { [<(refs)+ {yield $mediaNews}] }

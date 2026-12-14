@@ -5,7 +5,14 @@ Every cassette is a real CIRCL Passive DNS/SSL response. Re-run this to refresh 
     CIRCL_USER=<user> CIRCL_PASS=<pass> pipenv run python3 scripts/pkgs/record_circl.py
 
 Pass cassette names to only record those (ex. ``pdns/domain pssl/cfetch``), the default is all
-of them. Existing cassettes are overwritten. The Authorization header is never saved.
+of them. An existing cassette is only replaced once its recording has worked, a failed run (ex. a
+401 for bad credentials) leaves it as it was. The Authorization header is never saved.
+
+The credentials are only read from the environment, they aren't the ones saved in a Cortex with
+``slib.pdns.admin.key``/``slib.pssl.admin.key`` (those are in a vault the packages alone read).
+
+The URLs are the ones the packages send: a CIDR block is its network address, and only an FQDN,
+IP, CIDR block or SHA1 is ever requested.
 
 The ``unauthorized`` cassettes aren't recorded here, they're CIRCL's 401 response with no
 credentials, written by hand.
@@ -77,13 +84,12 @@ RECORDINGS = {
     "pssl/query_ip": [(f"{PSSL}/query/172.228.24.7", {})],
     "pssl/query_cidr": [(f"{PSSL}/query/172.228.24.0/28", {})],
     "pssl/query_empty": [(f"{PSSL}/query/185.194.93.14", {})],
-    "pssl/query_cidr_too_big": [(f"{PSSL}/query/172.228.24.0/20", {})],
+    "pssl/query_cidr_too_big": [(f"{PSSL}/query/172.228.16.0/20", {})],
     "pssl/query_ipv6": [(f"{PSSL}/query/2a00:5980:93::14", {})],
     "pssl/cquery": [(f"{PSSL}/cquery/c46fed822dadac3f31f9bb4d1a78a1d9eae4567b", {})],
     "pssl/cquery_empty": [(f"{PSSL}/cquery/0000000000000000000000000000000000000000", {})],
     "pssl/cfetch": [(f"{PSSL}/cfetch/7c552ab044c76d1df4f5ddf358807bfdcd07fa57", {})],
     "pssl/cfetch_missing": [(f"{PSSL}/cfetch/0000000000000000000000000000000000000000", {})],
-    "pssl/cfetch_badhash": [(f"{PSSL}/cfetch/notasha1", {})],
     "pssl/query_fetch": [(f"{PSSL}/query/172.228.24.7", {})]
     + [(f"{PSSL}/cfetch/{sha1}", {}) for sha1 in CERTS_172_228_24_7],
 }
@@ -97,8 +103,11 @@ def cassettePath(name):
 async def record(name, auth):
     path = cassettePath(name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    if os.path.exists(path):
-        os.unlink(path)
+    # Record to a temp file that only replaces the cassette once every request has worked, so
+    # a failed run (ex. bad credentials) leaves the existing cassette as it was.
+    tmppath = f"{path}.recording"
+    if os.path.exists(tmppath):
+        os.unlink(tmppath)
 
     myvcr = vcr.VCR(
         record_mode="all",
@@ -107,17 +116,23 @@ async def record(name, auth):
     )
 
     # trust_env so HTTPS_PROXY is used, if it's set.
-    async with aiohttp.ClientSession(auth=auth, trust_env=True) as sess:
-        with myvcr.use_cassette(path):
-            prev = None
-            for req in RECORDINGS[name]:
-                url, headers = req(prev) if callable(req) else req
-                async with sess.get(url, headers=headers) as resp:
-                    await resp.read()
-                    print(f"{name}: {resp.status} {url}")
-                    if resp.status == 401:
-                        sys.exit("CIRCL returned a 401, check CIRCL_USER and CIRCL_PASS.")
-                    prev = resp
+    try:
+        async with aiohttp.ClientSession(auth=auth, trust_env=True) as sess:
+            with myvcr.use_cassette(tmppath):
+                prev = None
+                for req in RECORDINGS[name]:
+                    url, headers = req(prev) if callable(req) else req
+                    async with sess.get(url, headers=headers) as resp:
+                        await resp.read()
+                        print(f"{name}: {resp.status} {url}")
+                        if resp.status == 401:
+                            sys.exit("CIRCL returned a 401, check CIRCL_USER and CIRCL_PASS.")
+                        prev = resp
+        os.replace(tmppath, path)
+    finally:
+        # Only still here if the recording failed.
+        if os.path.exists(tmppath):
+            os.unlink(tmppath)
 
 
 async def main(argv):

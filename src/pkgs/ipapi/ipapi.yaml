@@ -1,5 +1,5 @@
 name: slib.ipapi
-version: 1.1.1
+version: 1.1.2
 guid: 92cc9d722c63125d64911389cd39c685
 
 synapse_version: ">=2.207.0,<3.0.0"
@@ -58,7 +58,8 @@ commands:
 
       Each IP's ASN (and the AS's org), geolocation (geo:place and geo:telem), reverse DNS name,
       and WHOIS org are modeled, and the IP is tagged with the hosting/mobile/proxy results
-      (see slib.ipapi.admin.settag).
+      (see slib.ipapi.admin.settag). A tag's time interval is when ip-api.com reported it,
+      and the tag is removed when ip-api.com no longer does.
 
       Inbound nodes are queried in batches of up to 100 with ip-api.com's batch endpoint, so
       they're yielded once their batch is done. Nodes that aren't inet:ipv4 or inet:ipv6 are
@@ -109,8 +110,16 @@ commands:
       limit and allow commercial use. Your key takes precedence over the global key set by
       slib.ipapi.admin.apikey. Prints whether you have a key set when run without arguments.
 
+      Storm queries are logged, and a key typed into one is logged with it. Pass the key as
+      a Storm variable (the "vars" of the Storm opts) instead, so only the variable's name is
+      in the query.
+
       Examples:
 
+        // Set your key, with opts of {"vars": {"apikey": "..."}}.
+        slib.ipapi.apikey $apikey
+
+        // Set your key. The key ends up in the Storm query log.
         slib.ipapi.apikey ABCDEFG
 
         slib.ipapi.apikey --clear
@@ -119,7 +128,7 @@ commands:
         - type: str
           nargs: "?"
           default: null
-          help: Your ip-api.com pro key.
+          help: Your ip-api.com pro key. Pass it as a Storm variable to keep it out of query logs.
       - - --clear
         - default: false
           action: store_true
@@ -134,8 +143,16 @@ commands:
       It's stored in a global scoped Synapse vault of type "ipapi", which only slib.ipapi's
       privileged module reads. Prints whether a key is set when run without arguments.
 
+      Storm queries are logged, and a key typed into one is logged with it. Pass the key as
+      a Storm variable (the "vars" of the Storm opts) instead, so only the variable's name is
+      in the query.
+
       Examples:
 
+        // Set the global key, with opts of {"vars": {"apikey": "..."}}.
+        slib.ipapi.admin.apikey $apikey
+
+        // Set the global key. The key ends up in the Storm query log.
         slib.ipapi.admin.apikey ABCDEFG
 
         slib.ipapi.admin.apikey --clear
@@ -144,7 +161,7 @@ commands:
         - type: str
           nargs: "?"
           default: null
-          help: The ip-api.com pro key.
+          help: The ip-api.com pro key. Pass it as a Storm variable to keep it out of query logs.
       - - --clear
         - default: false
           action: store_true

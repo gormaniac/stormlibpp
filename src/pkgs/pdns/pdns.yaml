@@ -1,5 +1,5 @@
 name: slib.pdns
-version: 0.1.0
+version: 0.2.0
 guid: b0c48ad2eec04567a5ecae461017ebbe
 
 synapse_version: ">=2.207.0,<3.0.0"
@@ -17,10 +17,12 @@ docs:
   - title: README
     path: README.md
 
-# Runs every time the package loads.
+# Runs every time the package loads. migrateAuth() moves credentials saved by slib.pdns 0.1.0
+# (in $lib.globals) into the vault, and does nothing once they're gone.
 onload: |
   [ meta:source=696c119cb73c4a079a2865108c96668a :name="circl.lu passive dns" :url=https://www.circl.lu/services/passive-dns/ ]
-  | spin
+  | spin |
+  $lib.import(slib.pdns.lib.admin).migrateAuth()
 
 perms:
   - perm: [ slib, pdns, admin ]
@@ -114,9 +116,20 @@ commands:
 
       Request access from CIRCL at https://www.circl.lu/contact/.
 
+      The credentials are stored together as the secrets of a global scoped Synapse vault of
+      type "pdns", which only slib.pdns's privileged module reads. Prints whether credentials
+      are set when run without arguments.
+
+      Storm queries are logged, and a password typed into one is logged with it. Pass the
+      credentials as Storm variables (the "vars" of the Storm opts) instead, so only the
+      variable names are in the query.
+
       Examples:
 
-        // Set the credentials.
+        // Set the credentials, with opts of {"vars": {"user": "...", "passwd": "..."}}.
+        slib.pdns.admin.key $user $passwd
+
+        // Set the credentials. The password ends up in the Storm query log.
         slib.pdns.admin.key myuser mypassword
 
         // Remove the credentials.
@@ -127,13 +140,13 @@ commands:
         - type: str
           default: ''
           nargs: '?'
-          help: The CIRCL Passive DNS username.
+          help: The CIRCL Passive DNS username, which can't have a ":" in it.
 
       - - password
         - type: str
           default: ''
           nargs: '?'
-          help: The CIRCL Passive DNS password.
+          help: The CIRCL Passive DNS password. Pass it as a Storm variable to keep it out of query logs.
 
       - - --clear
         - default: false

@@ -240,6 +240,36 @@ class IpApiQueryTest(IpApiBase):
                 self.false(retn["status"])
                 self.isin("requires a list of IP address strings", retn["mesg"])
 
+    async def test_ipapi_batch_only_ips(self):
+        """Only IP addresses are sent to /batch: ip-api.com answers "" with the Cortex's own IP."""
+
+        async with self.getFakeCore() as (core, fake):
+            ips = ["1.1.1.1", "", "example.com", "2001:4860:4860:0::8888", "8.8.8.8/../x", "fe80::1%eth0", "2.2.2.2"]
+            for mod in ("slib.ipapi.privsep", "slib.ipapi.lib"):
+                fake.requests.clear()
+                retn = await core.callStorm(f"return($lib.import({mod}).queryBatch($ips))", opts={"vars": {"ips": ips}})
+                self.true(retn["status"])
+                self.eq([["1.1.1.1", "2001:4860:4860::8888", "2.2.2.2"]], fake.batches())
+
+                # One result for each string, in order.
+                self.eq([True, False, False, True, False, False, True], [r["status"] for r in retn["data"]])
+                self.eq(["1.1.1.1", "2001:4860:4860::8888", "2.2.2.2"], [r["data"]["query"] for r in retn["data"] if r["status"]])
+                for indx in (1, 2, 4, 5):
+                    self.eq(f"ip-api.com can only be queried for an IPv4 or IPv6 address, not: {ips[indx]}", retn["data"][indx]["mesg"])
+
+            # Nothing is sent when none of them are IPs.
+            fake.requests.clear()
+            retn = await core.callStorm("return($lib.import(slib.ipapi.privsep).queryBatch(('', 'example.com')))")
+            self.eq([False, False], [r["status"] for r in retn["data"]])
+            self.eq([], fake.requests)
+
+            # Nor by query().
+            for ip in ("", "example.com", "8.8.8.8\n/x", 134744072):
+                retn = await core.callStorm("return($lib.import(slib.ipapi.privsep).query($ip))", opts={"vars": {"ip": ip}})
+                self.false(retn["status"], msg=ip)
+                self.isin("can only be queried for an IPv4 or IPv6 address", retn["mesg"])
+            self.eq([], fake.requests)
+
     async def test_ipapi_batch_errors(self):
         async with self.getFakeCore() as (core, fake):
             await core.nodes("[ inet:ipv4=1.1.1.1 inet:ipv4=2.2.2.2 ]")
@@ -423,6 +453,61 @@ class IpApiKeyTest(IpApiBase):
             await self.query(core)
             self.none(await core.callStorm('return($lib.globals.get("slib:ipapi:ratelimit:json:until"))'))
 
+    async def test_ipapi_key_ratelimit(self):
+        """A rate limited request with a key waits and retries, without holding up other queries."""
+
+        async with self.getFakeCore() as (core, fake):
+            await core.stormlist("slib.ipapi.admin.apikey prokey")
+            rlkeys = 'return(($lib.globals.get("slib:ipapi:ratelimit:json:until"), $lib.globals.get("slib:ipapi:ratelimit:batch:until")))'
+
+            fake.replies.append((429, {"X-Ttl": "0.3"}, {"status": "fail", "message": "rate limited"}))
+            start = time.monotonic()
+            await self.query(core)
+            # It waited out the window before the retry (it used to retry at once).
+            self.ge(time.monotonic() - start, 0.25)
+            self.eq(["8.8.8.8", "8.8.8.8"], fake.ips())
+            self.len(1, await core.nodes("inet:ipv4=8.8.8.8 +:asn"))
+            # The free endpoints' shared window isn't the key's, and isn't set by it.
+            self.eq([None, None], await core.callStorm(rlkeys))
+
+            await core.nodes("[ inet:ipv4=1.1.1.1 inet:ipv4=2.2.2.2 ]")
+            fake.replies.append((429, {"X-Ttl": "0.1"}, {"status": "fail", "message": "rate limited"}))
+            await self.query(core, "inet:ipv4=1.1.1.1 inet:ipv4=2.2.2.2 | slib.ipapi.query")
+            self.len(2, fake.batches())
+            self.eq([None, None], await core.callStorm(rlkeys))
+
+            # It still gives up after 3 retries.
+            fake.requests.clear()
+            for _ in range(5):
+                fake.replies.append((429, {"X-Ttl": "0"}, {"status": "fail", "message": "rate limited"}))
+            msgs = await self.query(core, warns=True)
+            self.stormIsInWarn("still rate limiting requests after 3 retries", msgs)
+            self.len(4, fake.ips())
+            self.eq([None, None], await core.callStorm(rlkeys))
+
+    async def test_ipapi_key_encoded(self):
+        """A key is URL encoded in the request, and scrubbed from errors in that form too."""
+
+        async with self.getFakeCore() as (core, fake):
+            key = "se cret&k=1#x/é"
+            # The key is a Storm variable, so it isn't in the (logged) query text.
+            msgs = await core.stormlist("slib.ipapi.admin.apikey $apikey", opts={"vars": {"apikey": key}})
+            self.stormIsInPrint("Saved the global ip-api.com pro key", msgs)
+
+            await self.query(core)
+            query = fake.requests[-1]["query"]
+            self.eq(key, query["key"])
+            self.sorteq(["key", "fields"], list(query))
+            self.isin("hosting", query["fields"])
+
+            encoded = "se+cret%26k%3D1%23x%2F%C3%A9"
+            scrub = "return($lib.import(slib.ipapi.privsep)._scrub($text, $apikey))"
+            for text in (f"GET /json/8.8.8.8?key={encoded}&fields=x failed", f"bad key: {key}"):
+                scrubbed = await core.callStorm(scrub, opts={"vars": {"text": text, "apikey": key}})
+                self.notin(key, scrubbed)
+                self.notin(encoded, scrubbed)
+                self.isin("<apikey>", scrubbed)
+
     async def test_ipapi_key_scrubbed(self):
         async with self.getTestCore() as core:
             await core.stormlist("slib.ipapi.admin.apikey supersecretkey")
@@ -582,6 +667,24 @@ class IpApiModelTest(IpApiBase):
             seen = await core.nodes(f"meta:source={SRCGUID} -(seen)> *")
             self.eq(["geo:telem", "inet:asn", "inet:ipv4"], sorted(n.ndef[0] for n in seen))
 
+    async def test_ipapi_model_source_other_view(self):
+        """The seen edges are made in views that can't see the meta:source the onload made."""
+
+        async with self.getFakeCore() as (core, fake):
+            # A view on a new layer, not a fork of the default view.
+            view = await core.callStorm("$layer = $lib.layer.add() return($lib.view.add(($layer.iden,)).iden)")
+            opts = {"view": view}
+            self.len(0, await core.nodes(f"meta:source={SRCGUID}", opts=opts))
+
+            await self.query(core, opts=opts)
+
+            nodes = await core.nodes(f"meta:source={SRCGUID}", opts=opts)
+            self.len(1, nodes)
+            self.eq("slib.ipapi", nodes[0].get("name"))
+            self.len(1, await core.nodes(f"meta:source={SRCGUID} -(seen)> inet:ipv4", opts=opts))
+            self.len(1, await core.nodes(f"meta:source={SRCGUID} -(seen)> inet:asn", opts=opts))
+            self.len(1, await core.nodes(f"meta:source={SRCGUID} -(seen)> geo:telem", opts=opts))
+
     async def test_ipapi_model_invalid_ip(self):
         async with self.getTestCore() as core:
             msgs = await core.stormlist("yield $lib.import(slib.ipapi.lib).modelResult(({'query': 'nope'}), (null))")
@@ -618,6 +721,74 @@ class IpApiTagTest(IpApiBase):
             await core.nodes("inet:ipv4=8.8.8.8 | [ -#rep ]")
             await self.query(core)
             self.eq({}, (await core.nodes("inet:ipv4=8.8.8.8"))[0].tags)
+
+    async def test_ipapi_tags_stale(self):
+        """A tag has the times ip-api.com reported it, and is removed when it no longer does."""
+
+        async with self.getFakeCore() as (core, fake):
+            await self.query(core)
+            first = (await core.nodes("inet:ipv4=8.8.8.8"))[0].tags["rep.ipapi.infra.hosting"]
+            self.nn(first[0])
+            self.len(1, await core.nodes("inet:ipv4=8.8.8.8 +#rep.ipapi.infra.hosting@=(\"-1 min\", \"+1 min\")"))
+
+            # Still hosting: the interval is stretched to the later query.
+            await core.callStorm("$lib.time.sleep(0.05)")
+            await self.query(core)
+            again = (await core.nodes("inet:ipv4=8.8.8.8"))[0].tags["rep.ipapi.infra.hosting"]
+            self.eq(first[0], again[0])
+            self.gt(again[1], first[1])
+
+            # No longer hosting, now a proxy.
+            fake.results["8.8.8.8"] = data(hosting=False, proxy=True)
+            await self.query(core)
+            tags = (await core.nodes("inet:ipv4=8.8.8.8"))[0].tags
+            self.notin("rep.ipapi.infra.hosting", tags)
+            self.isin("rep.ipapi.infra.proxy", tags)
+            self.nn(tags["rep.ipapi.infra.proxy"][0])
+
+            # Other tags are left alone, as are slib.ipapi's when tags are disabled.
+            await core.nodes("inet:ipv4=8.8.8.8 [ +#mytag +#rep.ipapi.infra.mine ]")
+            fake.results["8.8.8.8"] = data(hosting=False, proxy=False)
+            self.stormHasNoErr(await core.stormlist("slib.ipapi.admin.disabletag"))
+            await self.query(core)
+            self.isin("rep.ipapi.infra.proxy", (await core.nodes("inet:ipv4=8.8.8.8"))[0].tags)
+            self.stormHasNoErr(await core.stormlist("slib.ipapi.admin.enabletag"))
+            await self.query(core)
+            tags = (await core.nodes("inet:ipv4=8.8.8.8"))[0].tags
+            self.notin("rep.ipapi.infra.proxy", tags)
+            self.isin("mytag", tags)
+            self.isin("rep.ipapi.infra.mine", tags)
+
+            # A user who can't remove tags can still query an IP that has no tag to remove.
+            user = await core.auth.addUser("user")
+            for rule in (("node", "add"), ("node", "prop", "set"), ("node", "tag", "add"), ("node", "edge", "add"), ("slib", "ipapi", "user")):
+                await user.addRule((True, rule))
+            fake.results["1.1.1.1"] = data(hosting=True, proxy=False, mobile=False)
+            await self.query(core, "slib.ipapi.query --query 1.1.1.1", opts={"user": user.iden})
+            self.isin("rep.ipapi.infra.hosting", (await core.nodes("inet:ipv4=1.1.1.1"))[0].tags)
+
+    async def test_ipapi_tag_cmds_once(self):
+        """The admin tag commands run once, however many nodes are inbound."""
+
+        async with self.getTestCore() as core:
+            await core.nodes("[ inet:ipv4=1.1.1.1 inet:ipv4=2.2.2.2 inet:ipv4=3.3.3.3 ]")
+
+            msgs = await core.stormlist("inet:ipv4 | slib.ipapi.admin.settag rep.myorg")
+            self.stormHasNoWarnErr(msgs)
+            self.len(1, [m for m in msgs if m[0] == "print"])
+            self.len(3, [m for m in msgs if m[0] == "node"])
+            self.eq("rep.myorg", await core.callStorm('return($lib.globals.get("slib:ipapi:tag:prefix"))'))
+
+            # enabletag warns when there's no prefix, once.
+            await core.callStorm('$lib.globals.pop("slib:ipapi:tag:prefix")')
+            msgs = await core.stormlist("inet:ipv4 | slib.ipapi.admin.enabletag")
+            self.len(1, [m for m in msgs if m[0] == "warn"])
+            self.len(3, [m for m in msgs if m[0] == "node"])
+
+            msgs = await core.stormlist("inet:ipv4 | slib.ipapi.admin.disabletag")
+            self.stormHasNoWarnErr(msgs)
+            self.len(3, [m for m in msgs if m[0] == "node"])
+            self.false(await core.callStorm('return($lib.globals.get("slib:ipapi:tag:enabled"))'))
 
     async def test_ipapi_settag(self):
         async with self.getTestCore() as core:
@@ -690,6 +861,7 @@ class IpApiPermsTest(IpApiBase):
                 ("json", "@127.0.0.1:1/json/8.8.8.8"),
                 ("json", "/json/8.8.8.8@127.0.0.1:1"),
                 ("json", "/json/8.8.8.8/../x"),
+                ("json", "/json/8.8.8.8\n"),
                 ("batch", "/json/8.8.8.8"),
                 ("json", "/batch"),
                 ("other", "/json/8.8.8.8"),

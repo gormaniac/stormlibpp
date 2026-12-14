@@ -1,26 +1,27 @@
-// Storm code for querying and ingesting ipinfo.io data into Synapse
+// Storm code for querying and ingesting ipinfo.io data into Synapse. Runs as the calling user.
+//
+// The ipinfo.io request is in slib.ipinfo.privsep.
 
 $inet = $lib.import(slib.utils.inet)
+$privSep = $lib.import(slib.ipinfo.privsep)
 
-function getIpInfo(ip, token) {
-    $url = "https://api.ipinfo.io/lite/"
+// The calling user's own ipinfo.io token (their "slib:ipinfo:token" user var), or (null).
+// This module isn't asroot, so the var is the caller's, not root's.
+function userToken() {
+    return($lib.user.vars.get("slib:ipinfo:token"))
+}
 
-    $headers = ({"Authorization": `Bearer {$token}`})
+// Query the ipinfo.io Lite API for an IP address, and return its response. Returns an empty
+// dict, with a warning, if the query failed.
+//
+// token is an ipinfo.io token. Without one the caller's own token is used, then the global one.
+function getIpInfo(ip, token=(null)) {
+    if (not $token) { $token = $userToken() }
 
-    $resp = $lib.inet.http.get($url, headers=$headers)
+    $retn = $privSep.query($ip, token=$token)
+    if $retn.status { return($retn.data) }
 
-    if ( $resp.code = 200 ) {
-        $data = $resp.json()
-        return($data)
-    }
-    else {
-        if ( $resp.code = -1 ) {
-            $lib.log.error(`An exception occurred querying the IpInfo API for "{$ip}": {$resp.err}`)
-        }
-        else {
-            $lib.log.warning(`An HTTP error was returned by the IpInfo API for "{$ip}": {$resp.code}`)
-        }
-    }
+    $lib.warn($retn.mesg)
 
     // Return an empty dict if we got no answer
     return(({}))
@@ -41,10 +42,13 @@ function ingestIpInfo(data, query) {
     return($node)
 }
 
-function doQuery(query, token) {
-    $resp = $getIpInfo($query, $token)
+function doQuery(query, token=(null)) {
+    $resp = $getIpInfo($query, token=$token)
 
-    emit $ingestIpInfo($resp, $query)
+    // Nothing to ingest when the query failed.
+    if $resp.ip {
+        emit $ingestIpInfo($resp, $query)
+    }
 
     stop
 }

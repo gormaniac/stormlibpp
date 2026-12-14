@@ -1,19 +1,89 @@
 // Admin APIs for slib.pssl. Runs asroot, gated by the slib.pssl.admin perm.
 
-$userKey = "slib:pssl:auth:user"
-$passKey = "slib:pssl:auth:passwd"
+// The CIRCL Passive SSL credentials (HTTP Basic auth) are the "username" and "password" secrets
+// of one global scoped vault of this type, which only slib.pssl.privsep reads.
+$vaultType = "pssl"
+$vaultName = "slib.pssl:global"
+
+// The $lib.globals keys slib.pssl 0.1.0 kept the credentials in, see migrateAuth().
+// NOTE: $lib.globals.get/pop are the only global var APIs in Synapse 2.x, this package
+// requires Synapse <3.0.0 (see synapse_version), so R005 is ignored here.
+$oldUserKey = "slib:pssl:auth:user"
+$oldPassKey = "slib:pssl:auth:passwd"
+
+// Why a username and password can't be used for HTTP Basic auth, or (null) if they can.
+function _badAuth(user, passwd) {
+    if ($lib.vars.type($user) != "str" or $lib.vars.type($passwd) != "str" or $user = '' or $passwd = '') {
+        return("a username and a password are required")
+    }
+    // HTTP Basic auth sends "<username>:<password>", so the first ":" ends the username.
+    if ($user.find(":") != null) {
+        return("the username can't have a \":\" in it")
+    }
+    return()
+}
+
+// Save both credentials in the vault with one write, making the vault if there isn't one.
+function _saveAuth(user, passwd) {
+    $secrets = ({"username": $user, "password": $passwd})
+    $vault = $lib.vault.bytype($vaultType, scope=global)
+    if $vault {
+        $vault.secrets = $secrets
+    } else {
+        $lib.vault.add($vaultName, $vaultType, global, (null), $secrets, ({}))
+    }
+}
 
 // Save the CIRCL Passive SSL credentials (HTTP Basic auth) that every slib.pssl request uses.
 function setAuth(user, passwd) {
-    if ($user = '' or $passwd = '') {
-        $lib.raise(BadArg, "slib.pssl.admin.key requires a username and a password, or --clear.")
+    $bad = $_badAuth($user, $passwd)
+    if $bad {
+        $lib.raise(BadArg, `slib.pssl.admin.key can't save the credentials, {$bad}. Pass a username and a password, or --clear.`)
     }
-    $lib.globals.set($userKey, $user)
-    $lib.globals.set($passKey, $passwd)
+    $_saveAuth($user, $passwd)
 }
 
-// Remove the saved CIRCL Passive SSL credentials.
+// Remove the saved CIRCL Passive SSL credentials. Returns whether there were any.
 function clearAuth() {
-    $lib.globals.pop($userKey)
-    $lib.globals.pop($passKey)
+    $vault = $lib.vault.bytype($vaultType, scope=global)
+    if ($vault = null) { return((false)) }
+    $vault.delete()
+    return((true))
+}
+
+// Whether the CIRCL Passive SSL credentials are set.
+function hasAuth() {
+    $vault = $lib.vault.bytype($vaultType, scope=global)
+    if ($vault = null or $vault.secrets = null) { return((false)) }
+    return(($vault.secrets.username != null and $vault.secrets.password != null))
+}
+
+// Move credentials saved by slib.pssl 0.1.0 (in $lib.globals) into the vault. The package's
+// onload calls this every time it loads, it does nothing once the old globals are gone.
+//
+// The globals are only removed after the vault has the credentials. Credentials already in
+// the vault are newer, so they're kept and the old ones are just removed. Old credentials
+// that could never have worked (one is missing, or the username has a ":") aren't moved.
+//
+// Returns "none" (nothing to do), "migrated", "kept" or "dropped".
+function migrateAuth() {
+    $user = $lib.globals.get($oldUserKey)  // noqa: R005
+    $passwd = $lib.globals.get($oldPassKey)  // noqa: R005
+    if ($user = null and $passwd = null) { return("none") }
+
+    $retn = "kept"
+    if (not $hasAuth()) {
+        if $_badAuth($user, $passwd) {
+            $retn = "dropped"
+            $lib.log.warning("slib.pssl: The CIRCL Passive SSL credentials saved by slib.pssl 0.1.0 are not usable and were removed, set them again with slib.pssl.admin.key.")
+        } else {
+            $_saveAuth($user, $passwd)
+            $retn = "migrated"
+            $lib.log.info(`slib.pssl: Moved the CIRCL Passive SSL credentials into the {$vaultName} vault.`)
+        }
+    }
+
+    $lib.globals.pop($oldUserKey)  // noqa: R005
+    $lib.globals.pop($oldPassKey)  // noqa: R005
+    return($retn)
 }

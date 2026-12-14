@@ -4,33 +4,69 @@ init {
     $bundleURL = $cmdopts.url
     $bundleObj = $cmdopts.obj
 
-    $bundleArgsPassed = (($bundleURL != "") or ($bundleObj != {}))
+    $bundleArgsPassed = (($bundleURL != "") or ($bundleObj != ({})))
 
-    if (($bundleURL != "") and ($bundleObj != {})) {
+    if (($bundleURL != "") and ($bundleObj != ({}))) {
         $lib.raise(Error, "Cannot use both --url and --obj!")
     }
 
+    // The bundle of --url or --obj. It doesn't come from a node, so it's resolved here, once,
+    // whether or not there are inbound nodes.
     $bundle = $lib.null
+
+    if ($bundleURL != "") {
+        $resp = $lib.inet.http.get($bundleURL)
+        if ($resp.code != 200) {
+            $lib.print(`Error requesting the remote STIX bundle from "{$bundleURL}"\nHTTP Status Code: {$resp.code}`)
+            if $lib.debug { $lib.print(`HTTP Error: {$resp.err}`) }
+        } else {
+            try {
+                $bundle = $lib.json.load($resp.body)
+            } catch * as err {
+                $lib.raise(Error, `The remote STIX bundle from "{$bundleURL}" is not valid JSON: {$err.mesg}`)
+            }
+        }
+    }
+    elif ($bundleObj != ({})) {
+        $bundle = $bundleObj
+    }
+
+    if ($bundleArgsPassed and $bundle = $lib.null) {
+        $lib.raise(Error, "No bundle found!")
+    }
+
+    // Whether any bundle was ingested, see the fini block.
+    $state = ({"ingested": $lib.false})
 }
 
-if (($node.form() = "it:sec:stix:bundle") and ($bundleArgsPassed = $lib.false)) {
-    $bundle = $node.data.get("stix:bundle")
+// --url and --obj aren't meant to accept inbound nodes, so they're all dropped here. That
+// leaves the pipeline empty, so the bundle is ingested exactly once, not once per inbound node.
+if $bundleArgsPassed { spin }
+
+// This branch must not reference $node at all - that would make it non-runtsafe and the
+// command would never run without inbound nodes.
+if $bundleArgsPassed {
+    $state.ingested = $lib.true
+    divert $cmdopts.yield $stixLib.ingest($bundle, yieldNodes=$cmdopts.yield)
 }
-elif ($bundleURL != "") {
-    $resp = $lib.inet.http.get($bundleURL)
-    if ($resp.code != 200) {
-        $lib.print(`Error requesting the remote STIX bundle from "{$bundleURL}"\nHTTP Status Code: {$resp.code}`)
-        if $lib.debug { $lib.print(`HTTP Error: {$resp.err}`) }
-    } else {
-        $bundle = $lib.json.load($resp.body)
+else {
+    $nodeBundle = $lib.null
+    if ($node.form() = "it:sec:stix:bundle") {
+        $nodeBundle = $node.data.get("stix:bundle")
+    }
+
+    if ($nodeBundle = $lib.null) {
+        $lib.raise(Error, "No bundle found!")
+    }
+
+    $state.ingested = $lib.true
+    divert $cmdopts.yield $stixLib.ingest($nodeBundle, yieldNodes=$cmdopts.yield)
+}
+
+// NOTE: The fini block must come last, any opers after it would get the nodes it yields.
+fini {
+    // Neither --url, --obj, nor an inbound node.
+    if (not $state.ingested) {
+        $lib.raise(Error, "No bundle found!")
     }
 }
-elif ($bundleObj != {}) {
-    $bundle=$bundleObj
-}
-
-if ($bundle = $lib.null) {
-    $lib.raise(Error, "No bundle found!")
-}
-
-divert $cmdopts.yield $stixLib.ingest($bundle, yieldNodes=$cmdopts.yield)

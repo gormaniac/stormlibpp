@@ -3,6 +3,9 @@
 // Runs asroot (gated by the slib.pssl.user perm) so it can read the credentials saved by
 // slib.pssl.admin.key without users being able to read them. Modeling is in slib.pssl.lib.
 //
+// The credentials are the "username" and "password" secrets of a global scoped vault of type
+// "pssl". A global vault's secrets can only be read by Cortex admins and the vault's editors.
+//
 // API docs: https://www.circl.lu/services/passive-ssl/
 //
 // Endpoints, all GET with HTTP Basic auth (as of 2026-11, see tests/pkgs/pssl/cassettes/ for
@@ -28,36 +31,86 @@
 // certificate fingerprint (expected SHA1 in hex format)". A 401 is bad or missing credentials.
 
 $url = "https://www.circl.lu/v2pssl"
-$userKey = "slib:pssl:auth:user"
-$passKey = "slib:pssl:auth:passwd"
+$vaultType = "pssl"
 
 function _fail(mesg) {
     return(({"status": (false), "mesg": $mesg, "data": (null)}))
 }
 
+// The value to send to an endpoint: valu as a normalized IP address or CIDR block ("query") or
+// SHA1 ("cquery" and "cfetch"), or (null) if it isn't one, or the endpoint isn't one of those.
+//
+// The endpoint and value go in the path of a request that has the credentials, and every
+// slib.pssl.user can call _request(). So only these endpoints and a normalized value are ever
+// sent, never the caller's text: text like "../x", "x?y" or "@evil.example/" could otherwise
+// reach other paths on www.circl.lu.
+function _queryValu(endpoint, valu) {
+    // Not ints: inet:ipv4 would take them as an address.
+    if ($lib.vars.type($valu) != "str") { return() }
+
+    switch $endpoint {
+        "query": {
+            // IPv4 first, inet:ipv6 takes IPv4 strings too (as ::ffff:x.x.x.x).
+            ($ok, $norm) = $lib.trycast(inet:ipv4, $valu)
+            if $ok { return($lib.model.type(inet:ipv4).repr($norm)) }
+
+            ($ok, $norm) = $lib.trycast(inet:cidr4, $valu)
+            if $ok { return($norm) }
+
+            // CIRCL doesn't support IPv6 (yet), its error says so. inet:ipv6 allows a scope
+            // (ex. "fe80::1%eth0"), which could hold URL syntax.
+            ($ok, $norm) = $lib.trycast(inet:ipv6, $valu)
+            if ($ok and $lib.regex.matches('^[0-9a-f:.]+$', $norm)) { return($norm) }
+        }
+        ("cquery", "cfetch"): {
+            ($ok, $norm) = $lib.trycast(hash:sha1, $valu)
+            if $ok { return($norm) }
+        }
+    }
+    return()
+}
+
 // GET <url>/<endpoint>/<valu>. Returns {"status", "mesg", "data"}, data is the JSON response.
+// endpoint is "query" (valu is an IP address or CIDR block), "cquery" or "cfetch" (a SHA1).
 //
 // Raises NeedConfValu if the credentials aren't set.
 function _request(endpoint, valu) {
     // The credentials are only read here, where they're used. Every function in an asroot module
     // can be called by a slib.pssl.user (a leading "_" doesn't make one private), so no function
     // may return them, or anything they can be recovered from, like the Authorization header.
-    $user = $lib.globals.get($userKey)
-    $passwd = $lib.globals.get($passKey)
-    if ($user = null or $passwd = null) {
+    $secrets = (null)
+    $vault = $lib.vault.bytype($vaultType, scope=global)
+    if $vault { $secrets = $vault.secrets }
+    if ($secrets = null or not $secrets.username or not $secrets.password) {
         $lib.raise(NeedConfValu, "The CIRCL Passive SSL credentials are not set. Set them with the slib.pssl.admin.key command.")
     }
-    $creds = `{$user}:{$passwd}`
+
+    $query = $_queryValu($endpoint, $valu)
+    if ($query = null) {
+        if ($endpoint = "cquery" or $endpoint = "cfetch") {
+            return($_fail(`CIRCL Passive SSL can only {$endpoint} a certificate SHA1 (in hex), not: {$valu}`))
+        }
+        return($_fail(`CIRCL Passive SSL can only query an IPv4 address or CIDR block, not: {$endpoint} {$valu}`))
+    }
+    $valu = $query
+
+    $creds = `{$secrets.username}:{$secrets.password}`
     $headers = ({"Authorization": `Basic {$lib.base64.encode($creds.encode())}`})
 
-    $resp = $lib.inet.http.get(`{$url}/{$endpoint}/{$valu}`, headers=$headers)
+    // Redirects aren't followed, they'd take the request (and maybe the credentials) elsewhere.
+    $resp = $lib.inet.http.get(`{$url}/{$endpoint}/{$valu}`, headers=$headers, allow_redirects=(false))
 
     if ($resp.code = 401) {
         return($_fail(`CIRCL Passive SSL rejected the credentials set with slib.pssl.admin.key (HTTP 401) while querying {$endpoint}: {$valu}`))
     }
     if ($resp.code = 400) {
         // CIRCL's error message is the body.
-        return($_fail(`CIRCL Passive SSL could not {$endpoint} {$valu}: {$resp.body.decode().strip()}`))
+        try {
+            $err = $resp.body.decode().strip()
+        } catch * as err {
+            $err = "HTTP 400 (the error message is not UTF-8 text)"
+        }
+        return($_fail(`CIRCL Passive SSL could not {$endpoint} {$valu}: {$err}`))
     }
     if ($resp.code != 200) {
         if ($resp.code = -1) {

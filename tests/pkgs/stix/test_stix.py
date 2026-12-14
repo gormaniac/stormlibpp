@@ -15,6 +15,27 @@ import synapse.tools.storm.pkg.gen as s_genpkg
 import yaml
 
 from ... import DIRNAME
+from ..fakehttp import fakeHttp
+
+BUNDLE_URL = "https://stix.example.com/bundle.json"
+BUNDLE = {
+    "type": "bundle",
+    "id": "bundle--00000000-0000-4000-8000-000000000001",
+    "objects": [],
+}
+# An import config that maps nothing, so no real config is downloaded.
+CONFIG = {"bundle": {}, "objects": {}, "relationships": []}
+
+
+def stixHttp(bundle=BUNDLE, config=CONFIG):
+    """Answer the bundle URL with bundle, and any other URL (the import config's) with config."""
+
+    def reply(req):
+        if req["url"] == BUNDLE_URL:
+            return bundle
+        return config
+
+    return fakeHttp(reply)
 
 
 @pytest.mark.parametrize("tag_source", ["project", "argument", "environment"])
@@ -139,6 +160,104 @@ class StixTest(s_test.StormPkgTest):
                 opts=opts,
             )
             self.stormIsInErr("Cannot use both --url and --obj!", msgs)
+
+    async def test_stix_ingest_no_nodes(self):
+        """--url and --obj work without inbound nodes (they used to raise "No bundle found!")."""
+
+        async with self.getTestCore() as core:
+            with stixHttp() as http:
+                msgs = await core.stormlist(f"slib.stix.ingest --url {BUNDLE_URL}")
+            self.stormHasNoWarnErr(msgs)
+            # The bundle, then the import config.
+            self.len(2, http.requests)
+            self.eq(BUNDLE_URL, http.urls()[0])
+            self.isin("stix_import_conf.json", http.urls()[1])
+
+            with stixHttp() as http:
+                msgs = await core.stormlist("slib.stix.ingest --obj $bundle", opts={"vars": {"bundle": BUNDLE}})
+            self.stormHasNoWarnErr(msgs)
+            self.len(1, http.requests)
+            self.isin("stix_import_conf.json", http.urls()[0])
+
+            with stixHttp() as http:
+                msgs = await core.stormlist("slib.stix.ingest --obj $bundle --yield", opts={"vars": {"bundle": BUNDLE}})
+            self.stormHasNoWarnErr(msgs)
+            self.len(1, http.requests)
+
+            # Neither --url, --obj nor a node is still an error.
+            with stixHttp() as http:
+                msgs = await core.stormlist("slib.stix.ingest")
+            self.stormIsInErr("No bundle found!", msgs)
+            self.eq([], http.urls())
+
+    async def test_stix_ingest_inbound(self):
+        """--url and --obj ignore inbound nodes, and ingest the bundle once."""
+
+        async with self.getTestCore() as core:
+            await core.nodes("[ inet:fqdn=a.example inet:fqdn=b.example inet:fqdn=c.example ]")
+
+            with stixHttp() as http:
+                msgs = await core.stormlist(f"inet:fqdn | slib.stix.ingest --url {BUNDLE_URL}")
+            self.stormHasNoWarnErr(msgs)
+            self.eq([BUNDLE_URL], [url for url in http.urls() if url == BUNDLE_URL])
+            self.len(2, http.requests)
+            self.len(0, [m for m in msgs if m[0] == "node"])
+
+            with stixHttp() as http:
+                msgs = await core.stormlist("inet:fqdn | slib.stix.ingest --obj $bundle", opts={"vars": {"bundle": BUNDLE}})
+            self.stormHasNoWarnErr(msgs)
+            self.len(1, http.requests)
+            self.len(0, [m for m in msgs if m[0] == "node"])
+
+    async def test_stix_ingest_node(self):
+        """Without --url or --obj, each inbound it:sec:stix:bundle's stix:bundle node data is ingested."""
+
+        async with self.getTestCore() as core:
+            opts = {"vars": {"bundle": BUNDLE}}
+            await core.nodes('[ it:sec:stix:bundle=* :id=one ] $node.data.set("stix:bundle", $bundle)', opts=opts)
+            await core.nodes('[ it:sec:stix:bundle=* :id=two ] $node.data.set("stix:bundle", $bundle)', opts=opts)
+
+            with stixHttp() as http:
+                msgs = await core.stormlist("it:sec:stix:bundle | slib.stix.ingest")
+            self.stormHasNoWarnErr(msgs)
+            # The import config is pulled for each bundle, nothing else is requested.
+            self.len(2, http.requests)
+            self.notin(BUNDLE_URL, http.urls())
+            self.len(2, [m for m in msgs if m[0] == "node"])
+
+            # A node with no bundle to ingest is an error.
+            for query in ("[ it:sec:stix:bundle=* :id=three ]", "[ inet:fqdn=a.example ]"):
+                with stixHttp() as http:
+                    msgs = await core.stormlist(f"{query} | slib.stix.ingest")
+                self.stormIsInErr("No bundle found!", msgs)
+                self.eq([], http.urls())
+
+    async def test_stix_ingest_bad_downloads(self):
+        """A download that fails, or isn't JSON, is the package's own error."""
+
+        async with self.getTestCore() as core:
+            with stixHttp(bundle=(404, "")) as http:
+                msgs = await core.stormlist(f"slib.stix.ingest --url {BUNDLE_URL}")
+            self.stormIsInPrint(f'Error requesting the remote STIX bundle from "{BUNDLE_URL}"', msgs)
+            self.stormIsInErr("No bundle found!", msgs)
+            self.eq([BUNDLE_URL], http.urls())
+
+            with stixHttp(bundle="<html>Not Found</html>") as http:
+                msgs = await core.stormlist(f"slib.stix.ingest --url {BUNDLE_URL}")
+            self.stormIsInErr(f'The remote STIX bundle from "{BUNDLE_URL}" is not valid JSON', msgs)
+            self.eq(["StormRaise"], [m[1][0] for m in msgs if m[0] == "err"])
+            self.eq([BUNDLE_URL], http.urls())
+
+            with stixHttp(config="<html>Not Found</html>") as http:
+                msgs = await core.stormlist("slib.stix.ingest --obj $bundle", opts={"vars": {"bundle": BUNDLE}})
+            self.stormIsInErr("The STIX import config from ", msgs)
+            self.stormIsInErr("is not valid JSON", msgs)
+            self.eq(["StormRaise"], [m[1][0] for m in msgs if m[0] == "err"])
+
+            with stixHttp(config="<html>Not Found</html>"):
+                msgs = await core.stormlist("$lib.import(slib.stix.lib).pullConfig(url=$url)",
+                                            opts={"vars": {"url": "https://example.com/custom.json"}})
+            self.stormIsInErr('The STIX import config from "https://example.com/custom.json" is not valid JSON', msgs)
 
     async def test_pinned_download_and_overrides(self):
         root = pathlib.Path(DIRNAME)

@@ -1,5 +1,5 @@
 name: dns-storm
-version: 1.1.1
+version: 1.1.2
 guid: 55d397b5e6b5042077105ec0c803ab5e
 
 synapse_version: ">=2.162.0,<3.0.0"
@@ -39,12 +39,16 @@ commands:
         // Lift an inet:ipv4 and make a reverse DNS query
         inet:ipv4=1.1.1.1 | dns.request --type PTR
 
+        // Make a reverse DNS query for an IP address string
+        dns.request --query 8.8.4.4 --type PTR
+
     cmdargs:
       - - --query
         - type: str
           default: ''
           help: |
-            An FQDN string to query for.
+            An FQDN string to query for. With --type PTR, an IPv4 or IPv6 address
+            (or its in-addr.arpa/ip6.arpa name).
 
             Ignores any nodes in the pipeline and uses the string passed to this arg.
 
@@ -52,10 +56,10 @@ commands:
         - type: str
           default: A
           help: |
-            The type of DNS query to make (A, TXT, NS, etc.).
+            The type of DNS query to make (A, TXT, NS, etc.), in any case.
 
             Defaults to DNS A records. See the mapping of supported query
-            types in the `dns.request.lib.storm` file.
-            
+            types in the `slib.dns.request.lib.storm` file.
+
             See the following link for further information on DNS query types:
             https://en.wikipedia.org/wiki/List_of_DNS_record_types

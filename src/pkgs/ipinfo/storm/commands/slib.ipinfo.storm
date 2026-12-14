@@ -1,37 +1,35 @@
 init {
     $ipinfolib = $lib.import(slib.ipinfo.lib)
-    $utils = $lib.import(slib.utils)
-    // TODO - cast query to an inet:fqdn (or an inet:ipv4 for ptr?) so we can error on bad input
     $queryOpt = $cmdopts.query
-    $token = $utils.getUserOrSystemOpt("slib:ipinfo:token")
-    if ($token = $lib.null) {
-        $lib.raise("No IpInfo API token named 'slib:ipinfo:token' was found in the user or system config.")
-    }
 }
 
-$query = ''
+// --query isn't meant to accept inbound nodes, so they're all dropped here. That leaves the
+// pipeline empty, so the --query request below is made exactly once, not once per inbound node.
+if ( $queryOpt != '' ) { spin }
 
-// Use the value in --query if it is passed
+// Use the value in --query if it is passed. This branch must not reference $node at all -
+// that would make it non-runtsafe and the command would never run without inbound nodes.
 if ( $queryOpt != '' ) {
-    // We spin when --query is used because this isn't meant to accept inbound nodes.
-    | spin |
-    $query = $queryOpt
+    // TODO - Make the yields optional
+    yield $ipinfolib.doQuery($queryOpt)
 }
 else {
+    $query = ''
 
-    // TODO - Make this shorter somehow, one line...
     switch $node.form() {
-        "inet:ipv4": {
-            $query = $node.value()
-        }
-        "inet:ipv6": {
-            $query = $node.value()
-        }
-        *: {
-            $lib.log.warning(`The node form "{$node.form()}" is not supported by the slib.ipinfo command.`)
-        }
+        // repr() not value() - ipinfo.io needs the printable address, not inet:ipv4's int.
+        "inet:ipv4": { $query = $node.repr() }
+        "inet:ipv6": { $query = $node.repr() }
+    }
+
+    if ($query != '') {
+        // The inbound node is the IP that's queried, so it passes through with what was modeled
+        // (or as it was, if the query failed). The subquery keeps doQuery's node, which is the
+        // same node, from being yielded a second time.
+        { yield $ipinfolib.doQuery($query) }
+    }
+    else {
+        // Never hit the API for unsupported forms, the node just passes through.
+        $lib.warn(`The node form "{$node.form()}" is not supported by the slib.ipinfo command, only inet:ipv4 and inet:ipv6 nodes are.`)
     }
 }
-
-// TODO - Make the yields optional
-yield $ipinfolib.doQuery($query, $token)

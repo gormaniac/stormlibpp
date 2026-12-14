@@ -2,15 +2,72 @@
 
 $queryTypes = ({"A": 1, "AAAA": 28, "CNAME": 5, "MX": 15, "NS": 2, "PTR": 12, "TXT": 16})
 
+// The reverse DNS name of an IP address, the name a PTR query for it asks for: the octets of
+// an IPv4 address in reverse under in-addr.arpa ("4.4.8.8.in-addr.arpa" for "8.8.4.4"), or the
+// 32 hex digits of an IPv6 address in reverse under ip6.arpa.
+// Returns (null) if ip isn't an IP address (ex. it already is a reverse DNS name).
+function ptrName(ip) {
+    if ($lib.vars.type($ip) != "str") { return() }
+
+    // IPv4 first, inet:ipv6 takes IPv4 strings too (as ::ffff:x.x.x.x).
+    ($ok, $ipv4) = $lib.trycast(inet:ipv4, $ip)
+    if $ok {
+        ($a, $b, $c, $d) = $lib.model.type(inet:ipv4).repr($ipv4).split(".")
+        return(`{$d}.{$c}.{$b}.{$a}.in-addr.arpa`)
+    }
+
+    // Only plain hex groups: not a scope ("fe80::1%eth0") or a dotted IPv4 suffix.
+    ($ok, $ipv6) = $lib.trycast(inet:ipv6, $ip)
+    if (not $ok or not $lib.regex.matches('^[0-9a-f:]+$', $ipv6)) { return() }
+
+    // The 8 groups, with the "::" of the normalized address filled back in.
+    $groups = ([])
+    $tail = ([])
+    $parts = $ipv6.split("::")
+    if $parts.0 { $groups = $parts.0.split(":") }
+    if ($lib.len($parts) > 1 and $parts.1) { $tail = $parts.1.split(":") }
+    for $i in $lib.range((8 - $lib.len($groups) - $lib.len($tail))) { $groups.append("0") }
+    for $group in $tail { $groups.append($group) }
+
+    $name = "ip6.arpa"
+    for $group in $groups {
+        $group = `000{$group}`
+        for $digit in $group.slice(($lib.len($group) - 4)) {
+            $name = `{$digit}.{$name}`
+        }
+    }
+    return($name)
+}
+
+// The IP address a reverse DNS name is for, as (form, valu): ("inet:ipv4", "8.8.4.4") for
+// "4.4.8.8.in-addr.arpa". Returns (null) if name isn't the reverse DNS name of one address
+// (or an address itself).
+function ptrAddr(name) {
+    // Synapse's inet:dns:name type knows how to read in-addr.arpa and ip6.arpa names.
+    try {
+        ($norm, $info) = $lib.model.type(inet:dns:name).norm($name)
+    } catch * as err {
+        return()
+    }
+    if ($info.subs.ipv4 != null) {
+        return(("inet:ipv4", $lib.model.type(inet:ipv4).repr($info.subs.ipv4)))
+    }
+    if ($info.subs.ipv6 != null) {
+        return(("inet:ipv6", $info.subs.ipv6))
+    }
+    return()
+}
+
+// Query Cloudflare's DoH service for a name, and return the list of answers. type is the
+// number of a DNS record type (ex. 1 for A). For a PTR query (12), an IP address is queried
+// by its reverse DNS name, see ptrName().
 function getDnsAnswer(fqdn, type=1) {
     $url = "https://cloudflare-dns.com/dns-query"
-    $mime = "application/dns-json"
 
-    if ($type = '12' and not $fqdn.endswith(".in-addr.arpa")) {
-        $query = `{$fqdn}.in-addr.arpa`
-    }
-    else {
-        $query = $fqdn
+    $query = $fqdn
+    if ($lib.cast(str, $type) = "12") {
+        $ptr = $ptrName($fqdn)
+        if $ptr { $query = $ptr }
     }
 
     $params = ({"name": $query, "type": $type})
@@ -18,23 +75,30 @@ function getDnsAnswer(fqdn, type=1) {
 
     $resp = $lib.inet.http.get($url, params=$params, headers=$headers)
 
-    if ( $resp.code = 200 ) {
-        $data = $resp.json()
-        return($data.Answer)
+    if ( $resp.code = -1 ) {
+        $lib.warn(`An exception occurred querying Cloudflare's DoH service ({$query}): {$resp.reason}`)
+        return(([]))
     }
-    else {
-        if ( $resp.code = -1 ) {
-            $lib.log.error(`An exception occurred querying Cloudflare DoH service ({$query}): {$resp.err}`)
-        }
-        else {
-            $lib.log.warning(`An HTTP error was returned by Cloudflare's DoH service ({$query}): {$resp.code}`)
-        }
+    if ( $resp.code != 200 ) {
+        $lib.warn(`An HTTP error was returned by Cloudflare's DoH service ({$query}): {$resp.code}`)
+        return(([]))
     }
 
-    // Return an empty list if we got no answer
-    return(([]))
+    try {
+        $data = $resp.json()
+    } catch * as err {
+        $lib.warn(`Cloudflare's DoH service returned invalid JSON ({$query}): {$err.mesg}`)
+        return(([]))
+    }
+
+    // There's no Answer when the name has no records of this type.
+    if ($lib.vars.type($data) != "dict" or $lib.vars.type($data.Answer) != "list") {
+        return(([]))
+    }
+    return($data.Answer)
 }
 
+// Model one answer to a query for the name query, made at qtime. Returns the inet:dns:answer.
 function ingestAnswer(answer, query, qtime) {
     [
         inet:dns:answer=($query, $answer.type, $answer.name, $answer.data, $qtime)
@@ -42,8 +106,7 @@ function ingestAnswer(answer, query, qtime) {
         // For now using slightly different seeds so we don't get the same GUID for both nodes - maybe change this?
         // TODO - Make it so one unique request can be used across all answers from said request
         :request={[( inet:dns:request=($query, $answer.data, $qtime) :time=$qtime :query:name=$query )]}
-        // TODO - this isn't supported until Synapse v2.144 or later
-        // :time=$qtime
+        :time=$qtime
     ]
 
     switch $answer.type {
@@ -59,13 +122,17 @@ function ingestAnswer(answer, query, qtime) {
         2: { [ :ns=($answer.name, $answer.data) ] }
         // TODO - Update the :dns:rev prop of the inet:ipv4/6 nodes
         12: {
-            ($ok, $_) = $lib.trycast(inet:ipv4, $query)
-            $ip = $answer.name.rstrip(".in-addr.arpa")
-            if $ok {
-                [ :rev=($ip, $answer.data) ]
-            }
-            else {
-                [ :rev6=($ip, $answer.data) ]
+            // The IP is the one that was asked about, from the name that was queried. The
+            // answer's name isn't always that name (ex. after a CNAME).
+            $addr = $ptrAddr($query)
+            if $addr {
+                ($form, $ip) = $addr
+                if ($form = "inet:ipv4") {
+                    [ :rev?=($ip, $answer.data) ]
+                }
+                else {
+                    [ :rev6?=($ip, $answer.data) ]
+                }
             }
         }
         16: { [ :txt?=($answer.name, $answer.data) ] }
@@ -75,20 +142,30 @@ function ingestAnswer(answer, query, qtime) {
     return($node)
 }
 
+// Make a DNS query and emit an inet:dns:answer for each answer. type is the name of a DNS
+// record type (see $queryTypes), in any case. A PTR query takes an IP address, or its reverse
+// DNS name.
 function doQuery(query, type="A") {
-    $answers = $lib.set()
     $qtime = $lib.time.now()
 
+    $type = $lib.cast(str, $type).upper()
     $typeNum = $queryTypes.$type
     if ($typeNum = $lib.null) {
-        $lib.log.warning(`Invalid DNS query type passed to dns.request.lib.query {$type}`)
+        $lib.warn(`dns.request does not support the DNS query type "{$type}", only: A, AAAA, CNAME, MX, NS, PTR and TXT.`)
         stop
     }
 
-    $dnsResponses = $getDnsAnswer($query, type=$typeNum)
+    // The name that is queried, and that the answers are modeled as answers to.
+    $name = $query
+    if ($typeNum = 12) {
+        $ptr = $ptrName($query)
+        if $ptr { $name = $ptr }
+    }
+
+    $dnsResponses = $getDnsAnswer($name, type=$typeNum)
 
     for $dnsAnswer in $dnsResponses {
-        emit $ingestAnswer($dnsAnswer, $query, $qtime)
+        emit $ingestAnswer($dnsAnswer, $name, $qtime)
     }
 
     stop

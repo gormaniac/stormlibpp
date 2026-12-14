@@ -3,6 +3,9 @@
 // Runs asroot (gated by the slib.pdns.user perm) so it can read the credentials saved by
 // slib.pdns.admin.key without users being able to read them. Modeling is in slib.pdns.lib.
 //
+// The credentials are the "username" and "password" secrets of a global scoped vault of type
+// "pdns". A global vault's secrets can only be read by Cortex admins and the vault's editors.
+//
 // API docs: https://www.circl.lu/services/passive-dns/
 //
 // GET https://www.circl.lu/pdns/query/<fqdn or ip>, HTTP Basic auth. CIDRs aren't supported.
@@ -34,8 +37,7 @@
 // A 401 is a text/html body (bad or missing credentials).
 
 $url = "https://www.circl.lu/pdns/query"
-$userKey = "slib:pdns:auth:user"
-$passKey = "slib:pdns:auth:passwd"
+$vaultType = "pdns"
 
 function _fail(mesg) {
     return(({"status": (false), "mesg": $mesg, "data": (null)}))
@@ -50,6 +52,30 @@ function _header(headers, name) {
     return((null))
 }
 
+// The value to query CIRCL Passive DNS for: valu as a normalized IPv4 address, IPv6 address or
+// FQDN, or (null) if it's none of them.
+//
+// The value goes in the path of a request that has the credentials, and every slib.pdns.user
+// can call request(). So only a normalized value is ever sent, never the caller's text: text
+// like "../x", "x?y" or "@evil.example/" could otherwise reach other paths on www.circl.lu.
+function _queryValu(valu) {
+    // Not ints: inet:ipv4 would take them as an address.
+    if ($lib.vars.type($valu) != "str") { return() }
+
+    // IPv4 first, inet:ipv6 takes IPv4 strings too (as ::ffff:x.x.x.x).
+    ($ok, $norm) = $lib.trycast(inet:ipv4, $valu)
+    if $ok { return($lib.model.type(inet:ipv4).repr($norm)) }
+
+    // inet:ipv6 allows a scope (ex. "fe80::1%eth0"), which could hold URL syntax.
+    ($ok, $norm) = $lib.trycast(inet:ipv6, $valu)
+    if ($ok and $lib.regex.matches('^[0-9a-f:.]+$', $norm)) { return($norm) }
+
+    ($ok, $norm) = $lib.trycast(inet:fqdn, $valu)
+    if $ok { return($norm) }
+
+    return()
+}
+
 // Query CIRCL Passive DNS for an FQDN or IP.
 //
 // Returns {"status", "mesg", "data"}. When status is true, data is:
@@ -62,12 +88,20 @@ function request(valu, rrtype=(null), active=(true), pagesize=(null), cursor=(nu
     // The credentials are only read here, where they're used. Every function in an asroot module
     // can be called by a slib.pdns.user (a leading "_" doesn't make one private), so no function
     // may return them, or anything they can be recovered from, like the Authorization header.
-    $user = $lib.globals.get($userKey)
-    $passwd = $lib.globals.get($passKey)
-    if ($user = null or $passwd = null) {
+    $secrets = (null)
+    $vault = $lib.vault.bytype($vaultType, scope=global)
+    if $vault { $secrets = $vault.secrets }
+    if ($secrets = null or not $secrets.username or not $secrets.password) {
         $lib.raise(NeedConfValu, "The CIRCL Passive DNS credentials are not set. Set them with the slib.pdns.admin.key command.")
     }
-    $creds = `{$user}:{$passwd}`
+
+    $query = $_queryValu($valu)
+    if ($query = null) {
+        return($_fail(`CIRCL Passive DNS can only be queried for an FQDN or an IP address, not: {$valu}`))
+    }
+    $valu = $query
+
+    $creds = `{$secrets.username}:{$secrets.password}`
     $headers = ({"Authorization": `Basic {$lib.base64.encode($creds.encode())}`})
 
     // CIRCL only checks that this header is there, its value is ignored.
@@ -76,7 +110,8 @@ function request(valu, rrtype=(null), active=(true), pagesize=(null), cursor=(nu
     if $pagesize { $headers."dribble-paginate-count" = $lib.cast(str, $pagesize) }
     if $cursor { $headers."dribble-paginate-cursor" = $cursor }
 
-    $resp = $lib.inet.http.get(`{$url}/{$valu}`, headers=$headers)
+    // Redirects aren't followed, they'd take the request (and maybe the credentials) elsewhere.
+    $resp = $lib.inet.http.get(`{$url}/{$valu}`, headers=$headers, allow_redirects=(false))
 
     if ($resp.code = 401) {
         return($_fail(`CIRCL Passive DNS rejected the credentials set with slib.pdns.admin.key (HTTP 401) while querying: {$valu}`))

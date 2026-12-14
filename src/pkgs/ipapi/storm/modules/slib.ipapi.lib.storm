@@ -12,6 +12,15 @@ init {
     $batchSize = (100)
 }
 
+// slib.ipapi's meta:source node. The onload makes it in the default view, so it's made here
+// if the view the query runs in can't see it (ex. a view that isn't a fork of the default view).
+function sourceNode() {
+    meta:source=$srcGuid
+    return($node)
+    [ meta:source=$srcGuid :name=slib.ipapi ]
+    return($node)
+}
+
 // The calling user's own ip-api.com pro key, from their user scoped "ipapi" vault, or (null).
 // Only the user scope is read, so another user's or role's secrets are never exposed. This
 // module isn't asroot, so the vault is the caller's, not root's.
@@ -65,7 +74,7 @@ function buildGeoTelemNode(ipNode, form, placeNode, data) {
         :place:latlong = $placeNode.props.latlong
         :place:loc ?= $loc
         :desc = `IP geolocation data for {$form}={$ipNode.repr()} at the coordinates {$data.lat}, {$data.lon} per ip-api.com.`
-        <(seen)+ { meta:source=$srcGuid }
+        <(seen)+ { yield $sourceNode() }
     ]
 
     // :time is when the IP was first seen at the place, later queries don't move it.
@@ -144,7 +153,7 @@ function buildASNNode(data) {
     if $data.asname { $names.append($data.asname) }
 
     yield $inet.asnNode($data.asnum, orgname=$ownerName, names=$names, orgtype=$orgtype)
-    [ <(seen)+ { meta:source=$srcGuid } ]
+    [ <(seen)+ { yield $sourceNode() } ]
     if $data.asname { [ :name=$data.asname ] }
 
     return($node)
@@ -173,7 +182,7 @@ function modelResult(data, tagPrefix, ipNode=(null)) {
             :latlong?=($data.lat, $data.lon)
             :place?=$placeNode
             :loc?=$buildLoc($data)
-            <(seen)+ { meta:source=$srcGuid }
+            <(seen)+ { yield $sourceNode() }
         ]
 
         if $asnNode { [ :asn=$asnNode ] }
@@ -181,13 +190,19 @@ function modelResult(data, tagPrefix, ipNode=(null)) {
         if $whoisOrg { [ <(owns)+ $whoisOrg ] }
 
         if ($tagPrefix != null) {
-            // TODO - add tag timestamps here
+            // Each tag's time interval is when ip-api.com reported it: every query that still
+            // reports it stretches the interval to now, and a query that doesn't removes the tag.
             // A subquery, a for loop in the pipeline would yield the node once per name.
             {
+                $now = $lib.time.now()
                 for $name in (hosting, proxy, mobile) {
+                    $tag = `{$tagPrefix}.{$name}`
                     if $data.$name {
-                        $tag = `{$tagPrefix}.{$name}`
-                        [ +#$tag ]
+                        [ +#$tag=$now ]
+                    }
+                    else {
+                        // Only if it's there, so the user needs no tag removal perm when it isn't.
+                        { +#$tag [ -#$tag ] }
                     }
                 }
             }
