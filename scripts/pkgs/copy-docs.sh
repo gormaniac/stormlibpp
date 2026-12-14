@@ -1,3 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 # Copy the README files from each package to the doc folder.
 # Meant to be run prior to building the sphinx docs.
 

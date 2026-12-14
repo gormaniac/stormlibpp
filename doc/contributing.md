@@ -27,7 +27,7 @@ The **Prepare Release** workflow runs the tests, bumps the version, updates `CHA
 - creates a GitHub Release with the version's changelog entry as its notes and the Python package, Storm package JSON files, and docs attached,
 - notifies the docs site so it picks up the new docs.
 
-Pushing a `v*` tag yourself (e.g. with `make release VERSION=x.x.x`) also runs the **Release** workflow.
+Pushing a `v*` tag yourself (e.g. with `make release VERSION=x.x.x`) also runs the **Release** workflow. It only publishes a tag whose commit is on `main`, and only after the Storm lint and the tests pass.
 
 The workflows rely on these repository secrets:
 

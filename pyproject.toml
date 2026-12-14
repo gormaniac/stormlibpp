@@ -15,6 +15,10 @@ requires-python = ">=3.11"
 dependencies = [
     "synapse>=2.225.0,<3",
     "marko>=2,<3",
+    # Imported directly (stormlibpp.httpcore, and stormlibpp.stormpkg/import/testing). Synapse
+    # needs both too, and pins the versions it supports.
+    "aiohttp",
+    "pyyaml",
 ]
 
 [project.optional-dependencies]

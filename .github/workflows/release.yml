@@ -7,15 +7,18 @@ on:
     tags:
       - "v*"
 
+# Each job asks for what it needs: only the release job can write.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  # Nothing is published unless the tag is a commit of main and its tests pass. This job has no
+  # secrets and a read-only token.
+  verify:
     runs-on: ubuntu-latest
 
     env:
@@ -23,12 +26,61 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # fetch-depth 0 fetches every branch. The fetch is only in case that ever changes.
+      - name: Verify the tag is on main
+        run: |
+          if ! git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Tag ${RELEASE_TAG} ($(git rev-parse HEAD)) is not a commit of main; releases are only published from main"
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install pipenv
+        run: pip install pipenv
+
+      - name: Set up project environment
+        run: make setup
+
+      - name: Install project package
+        run: make install-self
+
+      - name: Lint Storm packages
+        run: make lint-storm
+
+      - name: Run tests
+        run: make tests
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Set up Python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -58,8 +110,19 @@ jobs:
       - name: Package documentation
         run: tar -czf docs.tar.gz -C docs .
 
+      # A release without a CHANGELOG entry (changelog.py exits 1) only gets GitHub's generated
+      # notes, with a warning on the run. Any other failure stops the release.
       - name: Extract release notes from CHANGELOG
-        run: python3 scripts/changelog.py notes "${RELEASE_TAG}" > release-notes.md || true
+        run: |
+          status=0
+          python3 scripts/changelog.py notes "${RELEASE_TAG}" > release-notes.md || status=$?
+          if [ "${status}" -eq 1 ]; then
+            echo "::warning::CHANGELOG.md has no entry for ${RELEASE_TAG}; the GitHub Release will only have auto-generated notes"
+            : > release-notes.md
+          elif [ "${status}" -ne 0 ]; then
+            echo "::error::scripts/changelog.py failed with exit status ${status}"
+            exit "${status}"
+          fi
 
       # dist/ also holds the Storm package JSON files, so only upload the
       # Python sdist and wheel.
@@ -72,7 +135,7 @@ jobs:
           pipenv run python3 -m twine upload --non-interactive --skip-existing dist/*.whl dist/*.tar.gz
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3.0.3
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
@@ -91,5 +154,5 @@ jobs:
           gh api repos/gormaniac/docs.gormo.co/dispatches \
             -f event_type=doc-release \
             -f "client_payload[tag]=${RELEASE_TAG}" \
-            -f 'client_payload[repository]=${{ github.repository }}' \
+            -f "client_payload[repository]=${GITHUB_REPOSITORY}" \
             -f "client_payload[github_sha]=$(git rev-parse HEAD)"

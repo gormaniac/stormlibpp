@@ -22,7 +22,7 @@ build-storm: # Build all Storm packages in this project
 	./scripts/pkgs/build.sh
 
 .PHONY: push-storm
-push: # Push all package JSON files to a Cortex (requires CORTEX=<Telepath URL>)
+push-storm: # Push all package JSON files to a Cortex (requires CORTEX=<Telepath URL>)
 	./scripts/pkgs/push.sh $(CORTEX)
 
 .PHONY: setup
@@ -58,9 +58,16 @@ clean: clean-py # Remove build files - including a forced "git rm" of "dist/*"
 read-docs: # Open the package docs locally
 	open docs/index.html
 
+.PHONY: require-version
+require-version:
+	@test -n "$(VERSION)" || { echo "VERSION=#.#.# is required" >&2; exit 1; }
+
+# The order matters: "change-version" needs the project's environment ("setup"), and nothing is
+# changed before "clean" has run. The tests aren't run here: the Release workflow that the tag
+# push starts runs them before it publishes anything.
 .PHONY: release
-release: change-version clean setup build docs # Build a new versioned release and push it (requires VERSION=#.#.#)
-	python3 scripts/changelog.py release $(VERSION) || echo "WARNING: no CHANGELOG entries for v$(VERSION)"
+release: require-version clean setup change-version build docs # Build a new versioned release and push it (requires VERSION=#.#.#)
+	pipenv run python3 scripts/changelog.py release $(VERSION) || echo "WARNING: no CHANGELOG entries for v$(VERSION)"
 	git add doc/* pyproject.toml $(PKG_DIR)/__init__.py CHANGELOG.md
 	git commit -m "build: release v$(VERSION)"
 	git push
