@@ -40,16 +40,16 @@ def findVersions(root: str | pathlib.Path) -> dict[str, str | None]:
     root = pathlib.Path(root)
     found: dict[str, str | None] = {}
 
-    pyproj = tomllib.loads((root / "pyproject.toml").read_text())
+    pyproj = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproj.get("project", {})
     found["pyproject.toml"] = project.get("version")
 
     for init in sorted(root.glob("src/*/__init__.py")):
-        if match := _VERSION_RE.search(init.read_text()):
+        if match := _VERSION_RE.search(init.read_text(encoding="utf-8")):
             found[init.relative_to(root).as_posix()] = match.group(1)
 
     for proto in sorted(root.glob("src/*/pkgproto/*.yaml")):
-        data = yaml.safe_load(proto.read_text()) or {}
+        data = yaml.safe_load(proto.read_text(encoding="utf-8")) or {}
         if isinstance(data, dict) and "name" in data:
             valu = data.get("version")
             found[proto.relative_to(root).as_posix()] = (
@@ -59,7 +59,7 @@ def findVersions(root: str | pathlib.Path) -> dict[str, str | None]:
     lock = root / "uv.lock"
     if lock.exists() and project.get("name"):
         name = _norm(project["name"])
-        pkgs = tomllib.loads(lock.read_text()).get("package", [])
+        pkgs = tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
         found["uv.lock"] = next(
             (p.get("version") for p in pkgs if _norm(p.get("name", "")) == name), None
         )

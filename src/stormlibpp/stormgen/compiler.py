@@ -25,8 +25,24 @@ class StormProgram:
         return f"$stormgen_data = $lib.json.load({quoted})\n{self.text}\n"
 
 
+PROP_NAME = r"[a-z_][a-z0-9_]*(?:[:.][a-z0-9_]+)*"
+"""A property name, minus its leading ``:`` or ``.``."""
+PROP_KEY = re.compile(rf"(?::|\.|:\.){PROP_NAME}(?:\??(?:\+\+?|--?)?)")
+"""A property heading's key: a property name and an optional edit operator modifier.
+
+The modifier is what Storm allows before the ``=`` of a property edit: ``?`` (try),
+``+``/``-`` (add to/remove from an array), ``++``/``--``, or ``?`` before those.
+"""
+TAG_PROP_KEY = re.compile(r"[a-z_][a-z0-9_]*")
+"""A tag property heading's key, minus its leading ``:``."""
+
+
 class StormCompiler:
-    """Bind literal data separately from explicit Storm expressions."""
+    """Bind literal data separately from explicit Storm expressions.
+
+    Only values are bound as data. Forms, property keys, tag names and edge verbs
+    are interpolated into the Storm source, so they're validated first.
+    """
 
     def __init__(self) -> None:
         self.data: list[Any] = []
@@ -42,6 +58,14 @@ class StormCompiler:
         self.data.append(value)
         return f"$stormgen_data.{index}"
 
+    @staticmethod
+    def prop_key(key: str, pattern: re.Pattern = PROP_KEY) -> str:
+        """Validate a property heading's key before it's interpolated into Storm."""
+        key = key.strip()
+        if not pattern.fullmatch(key):
+            raise ValueError(f"Invalid property heading {key!r}")
+        return key
+
     def primary(self, text: str) -> str:
         value, expression = utils.heading_value(text)
         return self.value(StormExpression(value) if expression else value)
@@ -56,16 +80,18 @@ class StormCompiler:
                 if not re.fullmatch(r"[a-z_][a-z0-9_:]*", node.form):
                     raise ValueError(f"Invalid form heading {node.form!r}")
                 edits = [f"{node.form}={self.primary(node.valu)}"]
-                edits.extend(f"{prop.key}={self.value(prop.val)}" for prop in node.props)
+                edits.extend(
+                    f"{self.prop_key(prop.key)}={self.value(prop.val)}"
+                    for prop in node.props
+                )
                 for tag in node.tags:
                     expression = f"+#{tag.name}"
                     if tag.interval is not None:
                         expression += f"={self.value(tag.interval)}"
                     edits.append(expression)
-                    edits.extend(
-                        f"+#{tag.name}:{prop.key.removeprefix(':')}={self.value(prop.val)}"
-                        for prop in tag.props
-                    )
+                    for prop in tag.props:
+                        key = self.prop_key(prop.key.strip().removeprefix(":"), TAG_PROP_KEY)
+                        edits.append(f"+#{tag.name}:{key}={self.value(prop.val)}")
                 lines.append("[\n" + "\n".join(edits) + "\n]")
                 for edge in node.edges:
                     operator = f"<({edge.verb})+" if edge.reverse else f"+({edge.verb})>"

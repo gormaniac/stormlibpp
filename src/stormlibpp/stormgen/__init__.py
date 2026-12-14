@@ -210,11 +210,20 @@ class DocTag(DocNodeSection):
 
 
 class DocEdge(DocNodeSection):
-    """A directed edge statement and its ordered form/value targets."""
+    """A directed edge statement and its ordered form/value targets.
+
+    The verb must be a plain edge name (letters, digits and ``_ : . -``). It's
+    written into the generated Storm as is, so Storm variables, quoted strings
+    and other expressions are rejected.
+    """
 
     def __init__(self, part: DocPart) -> None:
         super().__init__("edge")
-        match = re.fullmatch(r"(?:-\(([^()\s]+)\)>|<\(([^()\s]+)\)-)", part.stripped_title)
+        match = re.fullmatch(
+            r"(?:-\(({v})\)>|<\(({v})\)-)".format(v=r"\w[\w:.-]*"),
+            part.stripped_title,
+            flags=re.ASCII,
+        )
         if match is None:
             raise ValueError(f"Invalid edge heading {part.title!r}")
         self.verb = match.group(1) or match.group(2)
@@ -400,6 +409,7 @@ class NodesConverter:
         if self.save_comments:
             raise ValueError("Documentation notes require stormgen.apply()")
         nodes = []
+        ival = None  # The ival type, only built if a tag has an interval.
         for node in self.doc_nodes:
             if not re.fullmatch(r"[a-z_][a-z0-9_:]*", node.form):
                 raise ValueError(f"Invalid form heading {node.form!r}")
@@ -421,7 +431,9 @@ class NodesConverter:
                 interval = (None, None)
                 if tag.interval is not None:
                     interval_value = utils.constant_value(tag.interval.text)
-                    interval = s_datamodel.Model().type("ival").norm(interval_value)[0]
+                    if ival is None:
+                        ival = s_datamodel.Model().type("ival")
+                    interval = ival.norm(interval_value)[0]
                 tags[tag.name] = interval
                 tagprops[tag.name] = {
                     prop.key.removeprefix(":"): self._value(prop.val)

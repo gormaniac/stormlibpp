@@ -1,5 +1,5 @@
 # TODO - Support JSON Lines files.
-"""
+r"""
 Recursively execute all Storm scripts in a folder (or folders) on a Synapse Cortex.
 
 All sub-folders of the given folder(s) are imported. Sub-folders, and their files,
@@ -14,9 +14,10 @@ Storm scripts can import ``.csv``, ``.json``, and ``.txt`` files. These are refe
 to as "data files." Data files are recognized by name, they must have the same name
 as the Storm script, but with the appropriate extension. Multiple data files
 can be specified for a Storm script by appending an underscore and a number to
-the file name of the data file. The following regex is used to find data files,
-where ``scriptname`` is the name of the Storm script minus the ``.storm`` extension:
-``scriptname(_\d+)?``.
+the file name of the data file. The whole name of a data file (minus its extension)
+must match the following regex, where ``scriptname`` is the literal name of the Storm
+script minus the ``.storm`` extension: ``scriptname(_\d+)?``. So ``foo.csv`` and
+``foo_1.csv`` are data files for ``foo.storm``, but ``foobar.csv`` is not.
 
 Just like with the out of the box csvtool, a ``$rows`` variable is injected into
 the Storm runtime that can be iterated over to do something with each row of the
@@ -36,7 +37,12 @@ on the Cortex.
 
 A special Storm script extension is recognized by this tool - ``.storml``. Rather than
 running these Storm scripts all in one. Each line in the ``.storml`` file is executed
-on the Cortex in its own runtime. Data files are not supported for ``.storml`` scripts.
+on the Cortex in its own runtime. Data files are not supported for ``.storml`` scripts,
+a data file with the same name as a ``.storml`` script is ignored (with a warning, unless
+it belongs to a ``.storm`` script of the same name).
+
+Errors streamed from Storm are printed and counted, they do not stop the import. The
+exit code is non-zero if any Storm error was seen.
 
 This script attempts to support the same thing as the out of the box csvtool.
 A local test Cortex can be spun up to test imports. A CLI can be dropped into
@@ -62,6 +68,7 @@ There are some differences though:
 import argparse
 import asyncio
 import copy
+import inspect
 import io
 import functools
 import os
@@ -118,7 +125,7 @@ async def import_storm_text(
     stormopts: StormOpts,
     print_skips: list,
     logfd: io.BufferedRandom,
-) -> None:
+) -> int:
     """Run Storm code on a Cortex and handle the messages for CLI output and logging.  
 
     Parameters
@@ -134,9 +141,18 @@ async def import_storm_text(
         A list of Storm message types to skip printing.
     logfd : io.BufferedRandom
         A file descriptor to log JSON Storm messages to.
+
+    Returns
+    -------
+    int
+        The number of ``err`` messages streamed from Storm.
     """
+    errcount = 0
     async for msg in core.storm(text, opts=stormopts):
+        if msg[0] == "err":
+            errcount += 1
         handle_msg(msg, print_skips=print_skips, logfd=logfd)
+    return errcount
 
 
 async def import_storml_file(
@@ -145,7 +161,7 @@ async def import_storml_file(
     stormopts: StormOpts,
     print_skips: list,
     logfd: io.BufferedRandom,
-) -> None:
+) -> int:
     """
     Run a "Storm Lines" script on a Cortex and handle the returned messages.
 
@@ -176,13 +192,22 @@ async def import_storml_file(
         A list of Storm message types to skip printing.
     logfd : io.BufferedRandom
         A file descriptor to log JSON Storm messages to.
+
+    Returns
+    -------
+    int
+        The number of ``err`` messages streamed from Storm.
     """
+    errcount = 0
     with open(storm_script, "r") as fd:
         for line in txt_genr(fd):
             # Skip comments and blank lines
             if line.strip().startswith("//") or line.strip() == "":
                 continue
-            await import_storm_text(core, line, stormopts, print_skips, logfd)
+            errcount += await import_storm_text(
+                core, line, stormopts, print_skips, logfd
+            )
+    return errcount
 
 
 class Importer:
@@ -203,13 +228,19 @@ class Importer:
     outp : _type_, optional
         Output handler, by default OUTP
     header : bool, optional
-        Whether the files have a header row, by default False.
+        Whether CSV files have a header row to skip, by default False. Only
+        applies to the "csv" file type.
     debug : bool, optional
         Enable debug mode, by default False.
     logfd : io.BufferedRandom, optional
         File descriptor to log JSON Storm messages to, by default None.
     splices : bool, optional
         Whether to use "splices" edit format, by default False.
+
+    Attributes
+    ----------
+    errcount : int
+        The number of ``err`` messages streamed from Storm by ``add_data``.
     """
 
     genrs = {
@@ -240,6 +271,7 @@ class Importer:
         self.header = header
         self.debug = debug
         self.logfd = logfd
+        self.errcount = 0
 
         if splices:
             self.edit_format = "splices"
@@ -251,11 +283,15 @@ class Importer:
 
     def iterrows(self):
         for path in self.files:
-            with open(path, "r", encoding="utf8") as fd:
-                if self.header and self.file_type in ("csv", "txt"):
-                    fd.readline()   ## Skip the header line
+            # NOTE - newline="" lets the csv module handle newlines in quoted fields.
+            with open(path, "r", encoding="utf8", newline="") as fd:
+                genr = self.genrs[self.file_type](fd)
 
-                for rows in s_common.chunks(self.genrs[self.file_type](fd), 1000):
+                if self.header and self.file_type == "csv":
+                    # Skip the header row via the csv reader, it may span lines.
+                    next(genr, None)
+
+                for rows in s_common.chunks(genr, 1000):
                     yield rows
 
     # TODO - Name this something better... that conveys it does the import. 
@@ -273,7 +309,10 @@ class Importer:
                 if mesg[0] == "node":
                     nodecount += 1
 
-                elif mesg[0] in ("err", "warn") and not self.debug:
+                if mesg[0] == "err":
+                    self.errcount += 1
+
+                if mesg[0] in ("err", "warn") and not self.debug:
                     self.outp.printf(repr(mesg))
 
                 elif mesg[0] == "print":
@@ -290,6 +329,9 @@ class Importer:
 def find_data_files(orig: str, files: list[str]) -> tuple[str, str]:
     """
     Find all data files in a list of files that have the same name (and path) as the original file.
+
+    A data file's name (minus the extension) must be exactly the name of the original
+    file (minus the extension), optionally followed by an underscore and a number.
     """
 
     extension_map = {
@@ -300,7 +342,7 @@ def find_data_files(orig: str, files: list[str]) -> tuple[str, str]:
 
     origparent = pathlib.Path(orig).parent
     origname = pathlib.Path(orig).stem
-    origre = re.compile(f"{origname}(_\d+)?")
+    origre = re.compile(rf"{re.escape(origname)}(_\d+)?")
 
     data_files = []
 
@@ -308,7 +350,7 @@ def find_data_files(orig: str, files: list[str]) -> tuple[str, str]:
         fpath = pathlib.Path(fname)
         if (
             fpath.parent == origparent
-            and origre.match(fpath.stem)
+            and origre.fullmatch(fpath.stem)
             and fpath.suffix in extension_map.keys()
         ):
             data_files.append((fname, extension_map[fpath.suffix]))
@@ -337,7 +379,10 @@ def get_args(argv: list[str]):
     )
     parser.add_argument(
         "--csv-header",
-        help="All CSVs processed by this script have headers",
+        help=(
+            "All CSVs processed by this script have a header row, which is skipped."
+            " Does not apply to .txt or .json data files."
+        ),
         action="store_true",
     )
     parser.add_argument(
@@ -363,7 +408,10 @@ def get_args(argv: list[str]):
     )
     parser.add_argument(
         "--view",
-        help="An optional view to work in - otherwise the Cortex's default is chosen",
+        help=(
+            "The iden of an optional view to work in - otherwise the Cortex's default"
+            " is chosen. Overrides any 'view' in --stormopts-file."
+        ),
         default=None,
     )
     parser.add_argument(
@@ -378,7 +426,7 @@ def get_args(argv: list[str]):
     parser.add_argument(
         "--stormopts-file",
         help=(
-            "A YAML file that defines custom stormopts to pass with each execution "
+            "A YAML file that defines custom stormopts (a mapping) to pass with each execution "
             "of Storm code. The 'rows' key of the 'vars' opt will always be overwritten "
             "by this script. The '--debug' flag will also override the 'debug' opt in "
             "this file. 'repr' is always set to True regardless of this file's contents."
@@ -431,6 +479,13 @@ async def import_data(
     args,
     splices,
 ):
+    errcount = 0
+    script_stems = {
+        str(pathlib.Path(script).with_suffix(""))
+        for script in storm_scripts
+        if not script.endswith(".storml")
+    }
+
     async with core_obj() as core:
         # TODO - Perhaps use an asyncio.map here or something similar to parallelize
         # NOTE - Don't use sorted here - it will put folders ahead of files
@@ -438,16 +493,32 @@ async def import_data(
             with open(storm_script, "r") as fd:
                 text = fd.read()
 
+            # Each line of a Storm Lines script is run on its own, they don't
+            # support data files.
+            if storm_script.endswith(".storml"):
+                if (
+                    find_data_files(storm_script, data_files)
+                    and str(pathlib.Path(storm_script).with_suffix(""))
+                    not in script_stems
+                ):
+                    OUTP.printf(
+                        f"WARNING: Data files are not supported for .storml scripts,"
+                        f" ignoring the data files of {storm_script}"
+                    )
+                # NOTE - This will wind up opening and closing the file twice.
+                errcount += await import_storml_file(
+                    core, storm_script, stormopts, print_skips, logfd=logfd
+                )
             # Use "Importer" if there's data files for this script,
             # otherwise just run the script.
-            if file_infos := find_data_files(storm_script, data_files):
+            elif file_infos := find_data_files(storm_script, data_files):
                 # TODO - Aggregate all "fpath"s of each ftype and pass them to Importer together.
                 # This was the original use case and this was changed to support multiple types
                 # of data files for a single Storm script. Importer already loops over all files
                 # passed to it.
                 for file_info in file_infos:
                     fpath, ftype = file_info
-                    await Importer(
+                    importer = Importer(
                         core,
                         [fpath],
                         ftype,
@@ -457,52 +528,82 @@ async def import_data(
                         debug=debug,
                         logfd=logfd,
                         splices=splices,
-                    ).add_data()
+                    )
+                    await importer.add_data()
+                    errcount += importer.errcount
             else:
-                if storm_script.endswith(".storml"):
-                    # NOTE - This will wind up opening and closing the file twice.
-                    # Do we want that? Maybe we do because we won't get here much?
-                    # Can always move this to the top of the for loop so they just run.
-                    await import_storml_file(
-                        core, storm_script, stormopts, print_skips, logfd=logfd
-                    )
-                else:
-                    await import_storm_text(
-                        core, text, stormopts, print_skips, logfd=logfd
-                    )
+                errcount += await import_storm_text(
+                    core, text, stormopts, print_skips, logfd=logfd
+                )
 
         if cli:
             await start_storm_cli(core, outp=OUTP, opts=args)
 
+    return errcount
+
+
+def load_stormopts(path: str) -> StormOpts:
+    """Load the custom stormopts in the YAML file at ``path``.
+
+    Raises
+    ------
+    ValueError
+        If the file can't be read, isn't valid YAML, or doesn't define a mapping.
+    """
+
+    try:
+        with open(path, "r", encoding="utf8") as fd:
+            stormopts = yaml.safe_load(fd)
+    except (OSError, yaml.YAMLError) as err:
+        raise ValueError(f"Unable to load the stormopts file {path}: {err}") from err
+
+    if stormopts is None:
+        return {}
+
+    if not isinstance(stormopts, dict):
+        raise ValueError(f"The stormopts file {path} must define a mapping!")
+
+    return stormopts
+
 
 async def main(argv: list[str]):
+    """Run the import, return a non-zero exit code (or error text) on failure."""
+
     args = get_args(argv)
-
-    if args.stormopts_file:
-        stormopts = yaml.safe_load(args.stormopts_file)
-    else:
-        stormopts = {}
-
-    stormopts.update({"repr": True})
-
-    if args.debug:
-        print_skips = []
-        stormopts["debug"] = True
-    else:
-        print_skips = args.print_skips
 
     # TODO - Break the loading and then importing code out into methods
     try:
+        if args.stormopts_file:
+            stormopts = load_stormopts(args.stormopts_file)
+        else:
+            stormopts = {}
+
+        stormopts.update({"repr": True})
+
+        if args.view:
+            stormopts["view"] = args.view
+
+        if args.debug:
+            print_skips = []
+            stormopts["debug"] = True
+        else:
+            print_skips = args.print_skips
+
+        # Only HTTP connections authenticate with a username and password.
+        use_http = bool(args.http and args.cortex and not args.local)
+
         # TODO - Support tokens here
-        username, password = get_cortex_creds(args.user)
-        core_obj = await get_cortex_obj(
+        username, password = get_cortex_creds(args.user) if use_http else ("", "")
+        core_obj = get_cortex_obj(
             cortex=args.cortex,
             local=args.local,
             http=args.http,
-            no_verify=not args.no_verify,
+            ssl_verify=not args.no_verify,
             username=username,
             password=password,
         )
+        if inspect.isawaitable(core_obj):
+            core_obj = await core_obj
     except ValueError as err:
         return str(err)
 
@@ -528,14 +629,22 @@ async def main(argv: list[str]):
         args.splices,
     )
 
-    if isinstance(core_obj, s_telepath.Proxy):
-        async with s_telepath.withTeleEnv():
-            await import_call()
-    else:
-        await import_call()
+    try:
+        if args.cortex and not args.http and not args.local:
+            # Telepath connections may need the user's Telepath environment (ex. aha://).
+            async with s_telepath.withTeleEnv():
+                errcount = await import_call()
+        else:
+            errcount = await import_call()
+    finally:
+        if logfd is not None:
+            logfd.close()
 
-    if logfd is not None:
-        logfd.close()
+    if errcount:
+        OUTP.printf(f"{errcount} Storm error(s) occurred during the import!")
+        return 1
+
+    return 0
 
 
 if __name__ == "__main__":

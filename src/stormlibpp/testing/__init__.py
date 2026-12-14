@@ -17,13 +17,19 @@ instead:
   go through ``Snap.warn()``, which sends a Storm warn message and usually logs it too.
 - Loading a Storm package logs deprecated package keys, ex. a command's forms key.
 
-The plugin collects all three for each test and fails the test if any were seen. Mark a
-test with ``@pytest.mark.allow_synapse_deprecations`` if it has to exercise a deprecated
-API on purpose.
+The plugin collects all three for each test and fails the test if any were seen. A test
+that would have passed is reported as failed; deprecations only seen while the test's
+fixtures are torn down (or in a test that didn't pass) are reported as a teardown error.
+Mark a test with ``@pytest.mark.allow_synapse_deprecations`` if it has to exercise a
+deprecated API on purpose.
 
 Deprecations logged outside of a test, ex. a deprecated import at collection time, are
 listed in the terminal summary and **fail the run**. Set the ``stormlibpp_outside_deprecations``
-ini option to ``warn`` to only list them.
+ini option to ``warn`` to only list them. Any other value is a usage error.
+
+Class, module, package and session scoped fixtures are set up before, and torn down after,
+a test's own collection starts and stops. So deprecations they log count as outside of a
+test, and the ``allow_synapse_deprecations`` marker doesn't cover them.
 
 **Local test servers work behind a proxy.** ``127.0.0.1`` and ``localhost`` are added to
 ``NO_PROXY``, so a fake upstream API on localhost is reached directly.
@@ -98,7 +104,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register the opt out marker."""
+    """Register the opt out marker, and check the ini option before any test runs."""
+    _failOutside(config)
     config.addinivalue_line(
         "markers",
         "allow_synapse_deprecations: don't fail the test for using deprecated Synapse APIs.",
@@ -136,6 +143,36 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
                 'To only list these, set stormlibpp_outside_deprecations = "warn" in your '
                 "pytest config, or run with -o stormlibpp_outside_deprecations=warn."
             )
+
+
+_SEEN = pytest.StashKey[set]()
+"""The deprecations a test has used so far."""
+_REPORTED = pytest.StashKey[set]()
+"""The deprecations a test has already been failed for."""
+
+
+def _usedMesg(seen: set) -> str:
+    return "Used deprecated Synapse APIs:\n" + "\n".join(sorted(seen))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    """Fail a test that would have passed, but used a deprecated Synapse API."""
+    outcome = yield
+    seen = item.stash.get(_SEEN, None)
+    # A test that didn't pass, or is expected to fail, keeps its own outcome. Its
+    # deprecations are reported when the fixture is torn down instead.
+    if (
+        not seen
+        or outcome.excinfo is not None
+        # unittest (so SynTest) tests keep their errors here instead of raising them.
+        or getattr(item, "_excinfo", None)
+        or item.get_closest_marker("xfail")
+        or not hasattr(outcome, "force_exception")
+    ):
+        return
+    item.stash[_REPORTED] = set(seen)
+    outcome.force_exception(pytest.fail.Exception(_usedMesg(seen), pytrace=False))
 
 
 def _allowed(request: pytest.FixtureRequest) -> bool:
@@ -179,13 +216,13 @@ def _failOnSynapseDeprecations(
     # Let each test see deprecations already logged by an earlier test.
     s_common.deprecated.cache_clear()
     _SYN_DEPRS.intest = seen = set()
+    request.node.stash[_SEEN] = seen
     try:
         yield
     finally:
         _SYN_DEPRS.intest = None
 
+    # The test's call was already failed for these, see pytest_runtest_call().
+    seen -= request.node.stash.get(_REPORTED, set())
     if seen:
-        pytest.fail(
-            "Used deprecated Synapse APIs:\n" + "\n".join(sorted(seen)),
-            pytrace=False,
-        )
+        pytest.fail(_usedMesg(seen), pytrace=False)

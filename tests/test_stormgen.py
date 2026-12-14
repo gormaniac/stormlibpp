@@ -588,3 +588,120 @@ def test_scalar_builtin_constants_use_ast_resolution(source, expected):
 def test_nested_runtime_values_are_not_resolved_offline(source):
     with pytest.raises(ValueError, match="Runtime Storm"):
         stormgen.utils.constant_value(source)
+
+
+NODE = "## inet:fqdn\n### a.example\n"
+
+
+@pytest.mark.parametrize("heading,match", [
+    # Tries to close the edit bracket and run another query.
+    (":loc ] | inet:fqdn | delnode | [ inet:fqdn:zone=1", "Invalid property heading"),
+    (":loc -#keep :loc=us", "Invalid property heading"),
+    # Smuggles a conditional edit operator in front of the equals sign.
+    (":loc*unset=us", "Invalid property heading"),
+    (":loc*$oper=us", "Invalid property heading"),
+    (":$prop=us", "Invalid property heading"),
+    (":LOC=us", "Invalid property heading"),
+])
+def test_compile_rejects_crafted_property_headings(heading, match):
+    for text in (
+        f"{NODE}#### {heading}\n",
+        f"{NODE}#### Tags\n##### #foo\n###### {heading}\n",
+    ):
+        with pytest.raises(ValueError, match=match):
+            stormgen.compile_storm(stormgen.parse(text))
+
+
+def test_compile_rejects_tag_property_operators():
+    text = f"{NODE}#### Tags\n##### #foo\n###### :risk?=10\n"
+    with pytest.raises(ValueError, match="Invalid property heading"):
+        stormgen.compile_storm(stormgen.parse(text))
+
+
+@pytest.mark.parametrize("heading,edit", [
+    (":loc=us", ":loc=us"),
+    (":loc = us", ":loc=us"),
+    (".seen=2020", ".seen=2020"),
+    (":dns:a=1", ":dns:a=1"),
+    (":_ext:prop=1", ":_ext:prop=1"),
+    (":loc?=us", ":loc?=us"),
+    (":names+=foo", ":names+=foo"),
+    (":names?-=foo", ":names?-=foo"),
+    (":names++=(foo, bar)", ":names++=(foo, bar)"),
+])
+def test_compile_accepts_property_headings(heading, edit):
+    program = stormgen.compile_storm(stormgen.parse(f"{NODE}#### {heading}\n"))
+    assert f"\n{edit}\n" in program.text
+
+
+@pytest.mark.parametrize("heading", [
+    "-($verb)>",
+    "-($lib.globals.get(verb))>",
+    "<($verb)-",
+    "-('refs')>",
+    "-(refs]|inet:fqdn|delnode|[+(refs)>",
+    "-(`{$verb}`)>",
+    "-(refs,uses)>",
+])
+def test_crafted_edge_verbs_are_rejected(heading):
+    text = f"{NODE}#### Edges\n##### {heading}\n- inet:fqdn=b.example\n"
+    with pytest.raises(ValueError, match="Invalid edge heading"):
+        stormgen.compile_storm(stormgen.parse(text))
+
+
+@pytest.mark.parametrize("verb", ["refs", "_my:edge", "has-part", "v1.uses"])
+def test_plain_edge_verbs_compile(verb):
+    text = f"{NODE}#### Edges\n##### -({verb})>\n- inet:fqdn=b.example\n"
+    assert f"[ +({verb})> " in stormgen.compile_storm(stormgen.parse(text)).text
+
+
+@pytest.mark.parametrize("value", [
+    "us ] | inet:fqdn | delnode | [ inet:fqdn=b.example",
+    "us :zone=1",
+    "(1, 2) $lib.print(x)",
+    "$lib.true | delnode",
+    "us\n] | inet:fqdn | delnode | [ inet:fqdn=b.example",
+])
+def test_expressions_must_be_a_single_storm_value(value):
+    """parseEval rejects anything after a value, so expressions can't carry extra Storm."""
+    text = f"{NODE}#### :loc\n```storm\n{value}\n```\n"
+    with pytest.raises(ValueError, match="Invalid Storm expression"):
+        stormgen.compile_storm(stormgen.parse(text))
+
+
+def test_expression_trailing_comment_stays_on_its_line():
+    text = f"{NODE}#### :loc\n```storm\nus // ] | delnode\n```\n#### :zone=1\n"
+    program = stormgen.compile_storm(stormgen.parse(text))
+    assert "\n:loc=us // ] | delnode\n:zone=1\n]" in program.text
+
+
+def test_generated_edge_targets_are_not_bound_to_a_variable():
+    text = f"{NODE}#### Edges\n##### -(refs)>\n- ou:org=*\n- ou:org=(a, b)\n"
+    program = stormgen.compile_storm(stormgen.parse(text))
+    assert "[ +(refs)> { [ ou:org=* ] } ]" in program.text
+    assert "$stormgen_target = (a, b)\n[ +(refs)> { [ ou:org=$stormgen_target ] } ]" in program.text
+
+
+def test_convert_builds_one_datamodel_for_all_tag_intervals(monkeypatch):
+    import synapse.datamodel as s_datamodel
+
+    built = []
+    model = s_datamodel.Model
+
+    def _model(*args, **kwargs):
+        built.append(1)
+        return model(*args, **kwargs)
+
+    monkeypatch.setattr(s_datamodel, "Model", _model)
+    doc = stormgen.parse(
+        f"{NODE}#### Tags\n##### #one=(2020, 2021)\n##### #two=(2022, 2023)\n"
+        "### b.example\n#### Tags\n##### #one=(2020, 2021)\n"
+    )
+    nodes = stormgen.convert(doc)
+    assert len(built) == 1
+    assert nodes[0].tags["one"] != nodes[0].tags["two"]
+    assert nodes[1].tags["one"] == nodes[0].tags["one"]
+
+    built.clear()
+    stormgen.convert(stormgen.parse(NODE))
+    assert built == []

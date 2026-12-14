@@ -108,6 +108,83 @@ def test_save_error_is_wrapped(tmp_path):
         config.save(tmp_path / "invalid.json")
 
 
+def test_failed_save_keeps_existing_file(tmp_path):
+    output = tmp_path / "config.json"
+    config = BundleConf(out=str(output), map={})
+    config.save()
+    expected = output.read_text()
+    assert json.loads(expected) == BLANK_CONF
+    mode = output.stat().st_mode
+
+    config.bundle_conf["objects"]["invalid"] = object()
+    with pytest.raises(errors.BundleConfSaveError):
+        config.save()
+    assert output.read_text() == expected
+    assert [path.name for path in tmp_path.iterdir()] == ["config.json"]
+
+    del config.bundle_conf["objects"]["invalid"]
+    config.bundle_conf["addbundle"] = False
+    config.save()
+    assert json.loads(output.read_text())["addbundle"] is False
+    assert output.stat().st_mode == mode
+    assert [path.name for path in tmp_path.iterdir()] == ["config.json"]
+
+
+def test_storm_path_implies_custom_config(tmp_path):
+    (tmp_path / "objects").mkdir()
+    (tmp_path / "objects/example.storm").write_text("return($lib.null)")
+    config = BundleConf(
+        storm_path=str(tmp_path), map={"objects": {"example": "example.storm"}}
+    )
+    assert config.default is False
+    assert config.path == tmp_path.resolve()
+    config.load()
+    assert config.bundle_conf["objects"] == {"example": {"storm": "return($lib.null)"}}
+
+    # An explicit default still wins, and no storm_path still means the packaged Storm.
+    packaged = BundleConf().path
+    assert BundleConf().default is True
+    assert BundleConf(storm_path=str(tmp_path), default=True).path == packaged
+    assert BundleConf(default=False).path == packaged
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {"relationships": [{"type": [None, "uses", None]}]},
+        {"relationships": [{"storm": "uses.storm"}]},
+        {"relationships": ["uses.storm"]},
+        {"objects": ["example"]},
+        {"bundle": 5},
+    ],
+)
+def test_malformed_map_is_wrapped(mapping):
+    config = BundleConf(map=mapping)
+    with pytest.raises(errors.BundleConfLoadStormError):
+        config.load()
+    assert config.bundle_conf == BLANK_CONF
+
+
+def test_storm_is_read_as_utf8(tmp_path, monkeypatch):
+    (tmp_path / "objects").mkdir()
+    storm = '[ it:dev:str="caf\u00e9 \u2603" ] return($node)'
+    (tmp_path / "objects/example.storm").write_text(storm, encoding="utf-8")
+    # Whatever the locale's preferred encoding is.
+    monkeypatch.setattr("locale.getpreferredencoding", lambda *args: "ascii")
+    monkeypatch.setattr("locale.getencoding", lambda: "ascii")
+    monkeypatch.setattr("io.text_encoding", lambda encoding, *args: encoding or "ascii")
+    config = BundleConf(
+        storm_path=str(tmp_path),
+        out=str(tmp_path / "config.json"),
+        map={"objects": {"example": "example.storm"}},
+    )
+    config.load()
+    assert config.bundle_conf["objects"]["example"]["storm"] == storm
+    config.save()
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved == config.bundle_conf
+
+
 def test_generated_config_is_current(tmp_path):
     script = pathlib.Path(__file__).parents[1] / "scripts/build_stix_conf.py"
     result = subprocess.run(

@@ -24,14 +24,14 @@ class CodeTags:
         return f'CodeTags(filename="{self.filename}")'
     
     def __str__(self) -> str:
-        out = io.StringIO(f"{self.filename}:\n")
+        # NOTE - A StringIO's initial value is overwritten by writes, so write the header.
+        out = io.StringIO()
+        print(f"{self.filename}:", file=out)
         for tag, comments in self.tags.items():
             print(tag, file=out)
             for comment in comments:
                 print(f"\t- {comment}", file=out)
-        out.flush()
-        out.seek(0)
-        return out.read()
+        return out.getvalue()
 
     def add(self, tag_name: str, comment: str):
         if tag_name not in self.tags:
@@ -66,7 +66,7 @@ class CodeTags:
         code_tags = cls(filename)
 
         try:
-            with open(filename, "r") as fd:
+            with open(filename, "r", encoding="utf-8") as fd:
                 fdata = fd.read()
                 for pattern in patterns:
                     for match_obj in pattern.finditer(fdata):
@@ -86,18 +86,29 @@ def find_code_tags(
     normal: bool = False,
     all: bool = False,
 ):
-    """Walk folder and find PEP-350 code tags."""
+    """Walk folder and find PEP-350 code tags.
 
-    for dpath, _, fnames in os.walk(folder):
+    Folders named ``.git``, ``doc`` or ``__pycache__`` under ``folder`` are skipped,
+    as are files that aren't UTF-8 text.
+    """
 
-        if (".git" in dpath) or ("doc" in dpath) or ("__pycache__" in dpath):
-            continue
+    skips = {".git", "doc", "__pycache__"}
+
+    for dpath, dnames, fnames in os.walk(folder):
+
+        # NOTE - Only names under folder count, not the path that leads to folder.
+        dnames[:] = sorted(dname for dname in dnames if dname not in skips)
 
         for fname in fnames:
             if (fname.endswith(".yaml") or fname.endswith(".json")):
                 continue
             fullpath = os.path.join(dpath, fname)
-            yield CodeTags.find(fullpath, only=only, normal=normal, all=all)
+            try:
+                code_tags = CodeTags.find(fullpath, only=only, normal=normal, all=all)
+            except UnicodeDecodeError:
+                # Not a text file.
+                continue
+            yield code_tags
 
 
 def main():
@@ -128,7 +139,6 @@ def main():
 
     folder = pathlib.Path(__file__).parent.parent.resolve()/"src"
 
-    # FIXME - For some reason filenames are being cut off in output
     # TODO - Figure out how to skip files with no tags found
     for code_tags in find_code_tags(folder, only=args.tag, normal=normal, all=args.all):
         code_tags.print()
