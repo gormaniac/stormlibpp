@@ -608,3 +608,423 @@ class X509Test(s_test.StormPkgTest):
                 "ipv6s": ("2001:db8::1",),
                 "urls": ("https://example.com/x",),
             }, res)
+
+    async def test_x509_identities_edge_cases(self):
+        """identities(): numeric CNs aren't IPv4s, and missing SANs or CNs are fine."""
+
+        q = "return($lib.import(slib.utils.x509).identities($sans, $cns))"
+        empty = {"fqdns": (), "emails": (), "ipv4s": (), "ipv6s": (), "urls": ()}
+        async with self.getTestCore() as core:
+            # Synapse casts all of these to an inet:ipv4 (12345678 is 0.188.97.78, 1.2 is 1.0.0.2,
+            # 010.1.1.1 is 8.1.1.1), only a dotted quad is an address.
+            cns = ["12345678", "1.2", "1", "0x7f000001", "010.1.1.1", "1.2.3", "1.2.3.4.5", "999.1.1.1",
+                   "20240101", "1.2.3.4\n"]
+            res = await core.callStorm(q, opts={"vars": {"sans": [], "cns": cns}})
+            self.eq(empty, res)
+
+            res = await core.callStorm(q, opts={"vars": {"sans": [["ip", "12345678"], ["ip", "1.2"], ["dns", "1.2"]],
+                                                         "cns": ["0.0.0.0", "255.255.255.255", "10.0.0.1", "v1.2"]}})
+            self.eq({**empty, "ipv4s": ("0.0.0.0", "10.0.0.1", "255.255.255.255"), "fqdns": ("v1.2",)}, res)
+
+            # A certificate without a subject CN has no $cert.subject.attrs.cn, and one without
+            # SANs can be passed as null too.
+            sans = [["dns", "san.example.com"], ["ip", "192.0.2.1"]]
+            res = await core.callStorm(q, opts={"vars": {"sans": sans, "cns": None}})
+            self.eq({**empty, "fqdns": ("san.example.com",), "ipv4s": ("192.0.2.1",)}, res)
+            res = await core.callStorm(q, opts={"vars": {"sans": None, "cns": ["cn.example.com"]}})
+            self.eq({**empty, "fqdns": ("cn.example.com",)}, res)
+            self.eq(empty, await core.callStorm(q, opts={"vars": {"sans": None, "cns": None}}))
+
+            # The same, from a parsed certificate with only SANs.
+            der = mkcert(subject=x509.Name([x509.NameAttribute(NameOID.ORGANIZATION_NAME, "No CN")]),
+                         exts=[(x509.SubjectAlternativeName([x509.DNSName("san.example.com")]), False)])
+            res = await core.callStorm(
+                """
+                $x = $lib.import(slib.utils.x509)
+                $cert = $x.parse($valu)
+                return($x.identities($cert.sans, $cert.subject.attrs.cn))
+                """,
+                opts={"vars": {"valu": der}},
+            )
+            self.eq({**empty, "fqdns": ("san.example.com",)}, res)
+
+    async def test_x509_serials(self):
+        """Serials are minimal two's complement hex, the same as the reference and Synapse."""
+
+        key = spki(ECKEY)
+        tbs = r.tbsder
+
+        def raw(byts):
+            return r.certder(tbs(key, serial=r.der(0x02, byts)))
+
+        # DER content -> (serial, negative, non-minimal)
+        rawcases = {
+            b"\x00\xff\x80\x12": ("ff8012", False, False),
+            b"\x00\x80": ("80", False, False),
+            b"\x00\xff": ("ff", False, False),
+            b"\x00\xff\xff": ("ffff", False, False),
+            b"\x00\xff\xff\x80": ("ffff80", False, False),
+            b"\x00": ("00", False, False),
+            b"\x7f": ("7f", False, False),
+            b"\x00\x00": ("00", False, True),
+            b"\x00\x00\xff\x80": ("ff80", False, True),
+            b"\x00\x00\x00\x01": ("01", False, True),
+            b"\x80": ("80", True, False),
+            b"\xff": ("ff", True, False),
+            b"\xff\x7f": ("ff7f", True, False),
+            b"\xff\x00\x80": ("ff0080", True, False),
+            b"\xff\xff\x80": ("80", True, True),
+            b"\xff\xff": ("ff", True, True),
+            b"\xff\xff\x7f\x00": ("ff7f00", True, True),
+        }
+        ints = [0, 1, 127, 128, 255, 256, 0x8012, 0xFF8012, 0xFFFF80, 0x00FF00FF, 2**159 - 1, 2**159, 2**160 - 1,
+                -1, -127, -128, -129, -255, -256, -32768, -0xFF8012, -(2**159)]
+
+        akiext = r.ext("2.5.29.35", r.seq(r.der(0x82, b"\x00\xff\x80\x12")))
+
+        async with self.getTestCore() as core:
+            res = await self.parseAll(core, [raw(b) for b in rawcases])
+            for (byts, (serial, negative, nonmin)), parsed in zip(rawcases.items(), res):
+                self.eq(serial, parsed.get("serial"), msg=(byts, parsed.get("mesg")))
+                self.eq(negative, "Negative serial number" in parsed["warnings"], msg=byts)
+                self.eq(nonmin, any("Non-minimal INTEGER" in w for w in parsed["warnings"]), msg=byts)
+
+            ders = [r.certder(tbs(key, serial=r.integer(i))) for i in ints]
+            for valu, der, parsed in zip(ints, ders, await self.parseAll(core, ders)):
+                self.eq(r.serialHex(valu), parsed["serial"], msg=valu)
+                if valu > 0:
+                    # cryptography doesn't load negative serials, and warns about a zero.
+                    self.eq(r.ref(der)["serial"], parsed["serial"], msg=valu)
+                self.eq(valu < 0, "Negative serial number" in parsed["warnings"], msg=valu)
+                if 0 <= valu < 2**160:
+                    # crypto:x509:cert:serial is a big endian hex value, zero padded to 20 bytes.
+                    norm = await core.callStorm(
+                        "[ crypto:x509:cert=* :serial=$s ] return(:serial)", opts={"vars": {"s": parsed["serial"]}}
+                    )
+                    self.eq(valu, int(norm, 16), msg=valu)
+                    self.len(40, norm)
+
+            # A serial cryptography built, with a high bit that needs a leading 00 in DER.
+            der = mkcert(serial=0xFF8012AB)
+            self.isin(b"\x02\x05\x00\xff\x80\x12\xab", der)
+            self.eq("ff8012ab", (await self.parse(core, der))["serial"])
+
+            parsed = await self.parse(core, r.certder(tbs(key, exts=[akiext])))
+            self.eq("ff8012", parsed["akiserial"])
+            self.eq([], list(parsed["warnings"]))
+
+    async def test_x509_times(self):
+        """Time forms outside RFC 5280: bad fast path values, fractions and UTC offsets."""
+
+        key = spki(ECKEY)
+        tbs = r.tbsder
+
+        def nb(node):
+            return r.certder(tbs(key, validity=seq2(node, r.gentime("20991231235959Z"))))
+
+        def seq2(a, b):
+            return r.seq(a, b)
+
+        bad = {
+            # Synapse's time parser ignores anything that isn't a digit, these must not use it.
+            "utcspaces": r.utctime("25 01 01 12 Z"),
+            "utcdashes": r.utctime("25-01-01 120Z"),
+            "utcalpha": r.utctime("ab0101000000Z"),
+            "utcalpha2": r.utctime("2501010000xxZ"),
+            "utcplus": r.utctime("250101+00000Z"),
+            "utcnewline": r.utctime("250101000000Z\n"),
+            "utcnewline2": r.utctime("2501010000Z\n"),
+            "gennewline": r.gentime("20500101000000Z\n"),
+            "genspaces": r.gentime("2050 01 01 12 Z"),
+            "genalpha": r.gentime("20500101000000xZ"),
+            "genalpha2": r.gentime("abcd0101000000Z"),
+            "gendots": r.gentime("2050.01.01.120Z"),
+            # UTC offsets are HHMM.
+            "off9999": r.utctime("250101000000+9999"),
+            "off2400": r.utctime("250101000000+2400"),
+            "off0060": r.utctime("250101000000-0060"),
+            "genoff2500": r.gentime("20500101000000+2500"),
+        }
+        good = {
+            "off2359": (r.utctime("250102000000+2359"), millis(2025, 1, 1, 0, 1)),
+            "offneg": (r.utctime("250101000000-1200"), millis(2025, 1, 1, 12)),
+            "genoff": (r.gentime("20500101000000+0130"), millis(2049, 12, 31, 22, 30)),
+            # A fraction is of the smallest unit present (X.680 46.2): seconds, minutes or hours.
+            "fracsec": (r.gentime("20501231235959.5Z"), millis(2050, 12, 31, 23, 59, 59) + 500),
+            "fracsec3": (r.gentime("20501231235959.123Z"), millis(2050, 12, 31, 23, 59, 59) + 123),
+            "fraccomma": (r.gentime("20501231235959,25Z"), millis(2050, 12, 31, 23, 59, 59) + 250),
+            "fraclong": (r.gentime("20501231235959.12399999999999999999999999Z"), millis(2050, 12, 31, 23, 59, 59) + 123),
+            "fracmin": (r.gentime("205012312359.5Z"), millis(2050, 12, 31, 23, 59, 30)),
+            "fracmin2": (r.gentime("205012312359.25Z"), millis(2050, 12, 31, 23, 59, 15)),
+            "frachour": (r.gentime("2050123123.5Z"), millis(2050, 12, 31, 23, 30)),
+            "frachour2": (r.gentime("2050123123.125Z"), millis(2050, 12, 31, 23, 7, 30)),
+            "frachouroff": (r.gentime("2050123123.5+0100"), millis(2050, 12, 31, 22, 30)),
+        }
+
+        async with self.getTestCore() as core:
+            res = dict(zip(bad, await self.parseAll(core, [nb(v) for v in bad.values()])))
+            for name, parsed in res.items():
+                self.eq("BadCert", parsed.get("err"), msg=(name, parsed.get("notbefore"), parsed.get("mesg")))
+            self.isin("Invalid UTCTime", res["utcspaces"]["mesg"])
+            self.isin("Invalid GeneralizedTime", res["genspaces"]["mesg"])
+            self.isin("out of range", res["off9999"]["mesg"])
+
+            res = dict(zip(good, await self.parseAll(core, [nb(v[0]) for v in good.values()])))
+            for name, parsed in res.items():
+                self.notin("err", parsed, msg=(name, parsed))
+                self.eq(good[name][1], parsed["notbefore"], msg=name)
+            for name in ("fracsec", "fracmin", "frachour"):
+                self.true(any("fractional" in w for w in res[name]["warnings"]), msg=name)
+            self.true(any("without seconds" in w for w in res["fracmin"]["warnings"]))
+            self.true(any("without minutes" in w for w in res["frachour"]["warnings"]))
+
+    async def test_x509_oid_names(self):
+        """The OID name table."""
+
+        names = {
+            "1.3.6.1.5.5.7.8.3": "permanentIdentifier",
+            "1.3.6.1.5.5.7.8.4": "hardwareModuleName",
+            "1.3.6.1.5.5.7.8.7": "SRVName",
+            "2.5.4.3": "commonName",
+            "1.2.3.4": "1.2.3.4",
+        }
+        async with self.getTestCore() as core:
+            res = await core.callStorm(
+                """
+                $x = $lib.import(slib.utils.x509)
+                $retn = ({})
+                for $oid in $oids { $retn.$oid = $x.oidName($oid) }
+                return($retn)
+                """,
+                opts={"vars": {"oids": list(names)}},
+            )
+            self.eq(names, res)
+
+    async def test_x509_caches(self):
+        """The OID and name caches never hide a warning from a later certificate."""
+
+        key = spki(ECKEY)
+        tbs = r.tbsder
+
+        # Two different non-minimal OIDs at the same offset of two extension values: the second
+        # one's warning is a duplicate of the first's.
+        oid1 = r.der(0x06, b"\x2a\x80\x03")
+        oid2 = r.der(0x06, b"\x2a\x80\x04")
+        aia = r.ext("1.3.6.1.5.5.7.1.1", r.seq(r.seq(oid1, r.der(0x86, b"http://a.example.com"))))
+        policies = r.ext("2.5.29.32", r.seq(r.seq(oid2)))
+        both = r.certder(tbs(key, exts=[aia, policies]))
+        second = r.certder(tbs(key, serial=r.integer(2), exts=[policies]))
+
+        # The same with two names that have an empty RDN.
+        name1 = r.nameder(r.der(0x31, b""), r.attr("2.5.4.3", b"one"))
+        name2 = r.nameder(r.der(0x31, b""), r.attr("2.5.4.3", b"two"))
+        san = r.ext("2.5.29.17", r.seq(r.der(0xA4, name1)))
+        ian = r.ext("2.5.29.18", r.seq(r.der(0xA4, name2)))
+        names = r.certder(tbs(key, serial=r.integer(3), exts=[san, ian]))
+        name2nd = r.certder(tbs(key, serial=r.integer(4), exts=[ian]))
+
+        async with self.getTestCore() as core:
+            res = await self.parseAll(core, [both, second, second, names, name2nd, name2nd])
+            for parsed in res:
+                self.notin("err", parsed, msg=parsed)
+            for parsed in res[:3]:
+                self.eq(["Non-minimal OBJECT IDENTIFIER arc at offset 4"], list(parsed["warnings"]))
+                self.eq("1.2.4", parsed["policies"][-1])
+            for parsed in res[3:]:
+                self.eq(["Empty RelativeDistinguishedName at offset 6"], list(parsed["warnings"]))
+                self.eq([["dirname", "CN=two,"]], [list(n) for n in parsed["ians"]])
+
+            # Clean values are still cached, and still parse the same from the cache.
+            der = mkcert()
+            res = await self.parseAll(core, [der, der])
+            self.eq(res[0], res[1])
+            self.eq(r.ref(der), r.project(res[1]))
+
+    async def test_x509_ext_errors(self):
+        """A malformed extension sets nothing but its "error"."""
+
+        key = spki(ECKEY)
+        tbs = r.tbsder
+        junk = r.der(0x04, b"\x01")
+
+        def one(oidstr, valu, critical=False):
+            return r.certder(tbs(key, exts=[r.ext(oidstr, valu, critical=critical)]))
+
+        cases = {
+            # extension: (DER, keys that must keep their defaults)
+            "bc": (one("2.5.29.19", r.seq(r.der(0x01, b"\xff"), junk)), {"ca": None, "pathlen": None}),
+            "bc2": (one("2.5.29.19", r.seq(r.der(0x01, b"\xff"), r.integer(1), r.der(0x02, b""))), {"ca": None, "pathlen": None}),
+            "eku": (one("2.5.29.37", r.seq(r.oid("1.3.6.1.5.5.7.3.1"), junk)), {"extkeyusage": []}),
+            "aki": (one("2.5.29.35", r.seq(r.der(0x80, b"\x01\x02"), r.der(0x82, b"\x05"), r.der(0x85, b"\x01"))),
+                    {"aki": None, "akiserial": None, "akiissuer": None}),
+            "crl": (one("2.5.29.31", r.seq(r.seq(r.der(0xA0, r.der(0xA0, r.der(0x86, b"http://crl.example.com")))), junk)),
+                    {"crls": [], "crldps": None}),
+            "aia": (one("1.3.6.1.5.5.7.1.1", r.seq(r.seq(r.oid("1.3.6.1.5.5.7.48.1"), r.der(0x86, b"http://ocsp.example.com")), junk)),
+                    {"ocsp": [], "caissuers": [], "aia": None}),
+            "nc": (one("2.5.29.30", r.seq(r.der(0xA0, r.seq(r.der(0x82, b"example.com"))), r.der(0xA5, b"")), critical=True),
+                   {"nameconstraints": None}),
+            "pc": (one("2.5.29.36", r.seq(r.der(0x80, b"\x01"), r.der(0x81, b""))), {"policyconstraints": None}),
+            "pm": (one("2.5.29.33", r.seq(r.seq(r.oid("1.2.3"), r.oid("1.2.4")), r.seq(r.oid("1.2.3")))), {"policymappings": None}),
+            "pku": (one("2.5.29.16", r.seq(r.der(0x80, b"20250101000000Z"), r.der(0x85, b""))), {"privatekeyusage": None}),
+            "tls": (one("1.3.6.1.5.5.7.1.24", r.seq(r.integer(5), junk)), {"tlsfeatures": None}),
+            "pol": (one("2.5.29.32", r.seq(r.seq(r.oid("2.23.140.1.2.1")), junk)), {"policies": [], "policyinfo": None}),
+            "san": (one("2.5.29.17", r.seq(r.der(0x82, b"example.com"), r.der(0x89, b"\x01"))), {"sans": []}),
+        }
+
+        async with self.getTestCore() as core:
+            res = dict(zip(cases, await self.parseAll(core, [c[0] for c in cases.values()])))
+            for name, parsed in res.items():
+                self.notin("err", parsed, msg=(name, parsed))
+                ext = parsed["extensions"][0]
+                self.isin("error", ext, msg=name)
+                self.false(ext["parsed"], msg=name)
+                self.true(any("Unable to parse extension" in w for w in parsed["warnings"]), msg=name)
+                for key_, valu in cases[name][1].items():
+                    got = parsed.get(key_)
+                    self.eq(valu, list(got) if isinstance(got, tuple) else got, msg=(name, key_))
+            self.eq(["2.5.29.30"], list(res["nc"]["unhandled"]))
+
+    async def test_x509_shape_checks(self):
+        """Values with the wrong shape are errors, not silently misread."""
+
+        key = spki(ECKEY)
+        tbs = r.tbsder
+
+        def one(oidstr, valu):
+            return r.certder(tbs(key, exts=[r.ext(oidstr, valu)]))
+
+        bad = {
+            # Constructed (BER) forms of the primitive GeneralNames.
+            "consdns": (one("2.5.29.17", r.seq(r.der(0xA2, r.der(0x04, b"example.com")))), "Constructed"),
+            "consemail": (one("2.5.29.17", r.seq(r.der(0xA1, r.der(0x04, b"a@example.com")))), "Constructed"),
+            "consuri": (one("2.5.29.17", r.seq(r.der(0xA6, r.der(0x04, b"http://example.com")))), "Constructed"),
+            "consip": (one("2.5.29.17", r.seq(r.der(0xA7, r.der(0x04, b"\x01\x02")))), "Constructed"),
+            "consrid": (one("2.5.29.17", r.seq(r.der(0xA8, r.der(0x06, b"\x2a\x03")))), "Constructed"),
+            # policyMappings must be pairs of OIDs.
+            "pmint": (one("2.5.29.33", r.seq(r.seq(r.integer(42), r.oid("1.2.4")))), "Expected an issuerDomainPolicy"),
+            "pmstr": (one("2.5.29.33", r.seq(r.seq(r.oid("1.2.3"), r.der(0x0C, b"\x2a\x03")))), "Expected a subjectDomainPolicy"),
+            # GeneralSubtree minimum [0] and maximum [1] are primitive, nothing else is allowed.
+            "stcons": (one("2.5.29.30", r.seq(r.der(0xA0, r.seq(r.der(0x82, b"example.com"), r.der(0xA0, r.integer(1)))))), "GeneralSubtree"),
+            "stextra": (one("2.5.29.30", r.seq(r.der(0xA0, r.seq(r.der(0x82, b"example.com"), r.integer(1))))), "GeneralSubtree"),
+            # PolicyConstraints only has [0] and [1], both primitive.
+            "pcuniv": (one("2.5.29.36", r.seq(r.integer(1))), "PolicyConstraints"),
+            "pcother": (one("2.5.29.36", r.seq(r.der(0x80, b"\x01"), r.der(0x82, b"\x01"))), "PolicyConstraints"),
+            "pccons": (one("2.5.29.36", r.seq(r.der(0xA0, r.integer(1)))), "PolicyConstraints"),
+        }
+        good = {
+            "st": one("2.5.29.30", r.seq(r.der(0xA1, r.seq(r.der(0x82, b"example.com"), r.der(0x80, b"\x01"), r.der(0x81, b"\x02"))))),
+            "pc": one("2.5.29.36", r.seq(r.der(0x80, b"\x02"), r.der(0x81, b"\x03"))),
+        }
+
+        async with self.getTestCore() as core:
+            res = dict(zip(bad, await self.parseAll(core, [c[0] for c in bad.values()])))
+            for name, parsed in res.items():
+                self.notin("err", parsed, msg=(name, parsed))
+                ext = parsed["extensions"][0]
+                self.isin(bad[name][1], ext.get("error", ""), msg=(name, ext))
+                self.false(ext["parsed"], msg=name)
+            self.eq([], list(res["consdns"]["sans"]))
+            self.none(res["pmint"].get("policymappings"))
+            self.none(res["pcuniv"].get("policyconstraints"))
+
+            res = dict(zip(good, await self.parseAll(core, list(good.values()))))
+            sub = res["st"]["nameconstraints"]["excluded"][0]
+            self.eq((["dns", "example.com"], 1, 2), (list(sub["name"]), sub["min"], sub["max"]))
+            self.eq({"requireexplicit": 2, "inhibitmapping": 3}, res["pc"]["policyconstraints"])
+
+    async def test_x509_san_ip_sizes(self):
+        """Only name constraints hold an address and netmask, a SAN iPAddress is 4 or 16 bytes."""
+
+        key = spki(ECKEY)
+        tbs = r.tbsder
+        v4 = b"\x0a\x00\x00\x00\xff\x00\x00\x00"
+        v6 = bytes.fromhex("20010db8" + "00" * 12 + "ffffffff" + "00" * 12)
+
+        def gns(oidstr, *byts):
+            return r.ext(oidstr, r.seq(*[r.der(0x87, b) for b in byts]))
+
+        aki = r.ext("2.5.29.35", r.seq(r.der(0xA1, r.der(0x87, v4))))
+        crl = r.ext("2.5.29.31", r.seq(r.seq(r.der(0xA0, r.der(0xA0, r.der(0x87, v4))))))
+        nc = r.ext("2.5.29.30", r.seq(r.der(0xA0, r.seq(r.der(0x87, v4)) + r.seq(r.der(0x87, v6)))), critical=True)
+        der = r.certder(tbs(key, exts=[gns("2.5.29.17", v4, v6, b"\x0a\x00\x00\x01"), gns("2.5.29.18", v4), aki, crl, nc]))
+
+        async with self.getTestCore() as core:
+            parsed = await self.parse(core, der)
+            self.eq([["ip", v4.hex()], ["ip", v6.hex()], ["ip", "10.0.0.1"]], [list(s) for s in parsed["sans"]])
+            self.eq([["ip", v4.hex()]], [list(s) for s in parsed["ians"]])
+            self.eq([["ip", v4.hex()]], [list(s) for s in parsed["akiissuer"]])
+            self.eq([["ip", v4.hex()]], [list(s) for s in parsed["crldps"][0]["full"]])
+            self.eq([["ip", "10.0.0.0/8"], ["ip", "2001:db8::/32"]],
+                    [list(t["name"]) for t in parsed["nameconstraints"]["permitted"]])
+            self.true(any("is 8 bytes" in w for w in parsed["warnings"]))
+            self.true(any("is 32 bytes" in w for w in parsed["warnings"]))
+
+            # An address and netmask isn't an identity.
+            ids = await core.callStorm(
+                "$x = $lib.import(slib.utils.x509) return($x.identities($x.parse($valu).sans, $lib.null))",
+                opts={"vars": {"valu": der}},
+            )
+            self.eq(("10.0.0.1",), ids["ipv4s"])
+            self.eq((), ids["ipv6s"])
+
+    async def test_x509_fingerprints(self):
+        """The fingerprints and size are the certificate's, not the input's."""
+
+        der = mkcert()
+        sha256 = hashlib.sha256(der).hexdigest()
+        trailing = der + b"\x00\x01\x02"
+        async with self.getTestCore() as core:
+            for valu in (trailing, base64.b64encode(trailing).decode()):
+                parsed = await self.parse(core, valu)
+                self.eq((sha256, hashlib.sha1(der).hexdigest(), hashlib.md5(der).hexdigest(), len(der)),
+                        (parsed["sha256"], parsed["sha1"], parsed["md5"], parsed["size"]))
+                self.ne(sha256, hashlib.sha256(trailing).hexdigest())
+                self.eq(["3 bytes of trailing data after the certificate"], list(parsed["warnings"]))
+
+            # The same for a TBSCertificate's hash.
+            tbs = r.tbsder(spki(ECKEY))
+            parsed = await self.parse(core, tbs + b"\x00")
+            self.eq(hashlib.sha256(tbs).hexdigest(), parsed["tbs"])
+            self.none(parsed["sha256"])
+
+    async def test_x509_base64_strict(self):
+        """Base64 with characters outside its alphabet is an error, they aren't skipped."""
+
+        der = mkcert()
+        b64 = base64.b64encode(der).decode()
+        self.true(b64.endswith("=") or len(der) % 3 == 0)
+        pem = x509.load_der_x509_certificate(der).public_bytes(serialization.Encoding.PEM).decode()
+        lines = pem.splitlines()
+
+        bad = [
+            b64[:40] + "!!!!" + b64[40:],
+            b64[:40] + "-_" + b64[40:],
+            b64[:40] + "*" + b64[40:] + "#",
+            "\x00" + b64,
+            b64[:40] + "====" + b64[40:],
+            base64.urlsafe_b64encode(b"\xfb\xff" + der).decode(),
+            b64.rstrip("=") + "===",
+            "\n".join(lines[:2] + ["===="] + lines[2:]),
+        ]
+        good = [
+            b64,
+            "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)),
+            f" \t{b64}\r\n",
+            pem,
+            pem.replace("\n", "\r\n"),
+        ]
+        async with self.getTestCore() as core:
+            for valu, parsed in zip(bad, await self.parseAll(core, bad)):
+                self.eq("BadCert", parsed.get("err"), msg=valu[:60])
+            self.isin("base64", (await self.parseAll(core, bad[:1]))[0]["mesg"])
+            for parsed in await self.parseAll(core, good):
+                self.eq(hashlib.sha256(der).hexdigest(), parsed.get("sha256"))
+
+            byts = await core.callStorm(
+                """
+                try { return($lib.import(slib.utils.x509).load($v)) }
+                catch BadCert as err { return($err.mesg) }
+                """,
+                opts={"vars": {"v": "AAEC!!!!"}},
+            )
+            self.isin("base64", byts)

@@ -106,7 +106,8 @@ $OIDNAMES = ({
     "2.23.140.1.2.3": "individual-validated", "2.23.140.1.4.1": "code-signing",
     // Other names
     "1.3.6.1.4.1.311.20.2.3": "userPrincipalName", "1.3.6.1.5.5.7.8.7": "SRVName",
-    "1.3.6.1.5.5.7.8.9": "SmtpUTF8Mailbox", "1.3.6.1.5.5.7.8.4": "permanentIdentifier",
+    "1.3.6.1.5.5.7.8.9": "SmtpUTF8Mailbox", "1.3.6.1.5.5.7.8.3": "permanentIdentifier",
+    "1.3.6.1.5.5.7.8.4": "hardwareModuleName",
 })
 
 // The RFC 4514 attribute type names. Every other attribute is written with its dotted OID.
@@ -206,7 +207,12 @@ function _fail(mesg) {
     $lib.raise(BadCert, $mesg)
 }
 
+// How many times _warn() has been called. The caches use it to tell whether a value warned,
+// since a warning that's already listed doesn't make "warnings" any longer.
+$WARNED = ({"count": 0})
+
 function _warn(ctx, mesg) {
+    $WARNED.count = ($WARNED.count + 1)
     if (not $ctx.warnings.has($mesg)) { $ctx.warnings.append($mesg) }
 }
 
@@ -376,18 +382,17 @@ function int(ctx, node) {
 }
 
 // An INTEGER as the minimal big endian two's complement hex Synapse uses for serials.
-// Positive values have no leading zero byte (00a3 -> a3).
+// Positive values have no leading zero byte (00a3 -> a3, 00ff80 -> ff80), so they're the
+// value's plain big endian hex. Negative values keep only the ff bytes their sign needs
+// (ffff80 -> 80). The first byte decides the sign: after a 00 nothing but 00 is padding.
 function intHexMin(ctx, node) {
     $text = $_intHex($ctx, $node)
-    while ($lib.len($text) > 2) {
-        $head = $text.slice(0, 2)
-        $next = $lib.hex.toint($text.slice(2, 4))
-        if ($head = "00") {
+    $head = $text.slice(0, 2)
+    if ($head = "00") {
+        while ($lib.len($text) > 2 and $text.slice(0, 2) = "00") { $text = $text.slice(2) }
+    } elif ($head = "ff") {
+        while ($lib.len($text) > 2 and $text.slice(0, 2) = "ff" and $lib.hex.toint($text.slice(2, 4)) >= 128) {
             $text = $text.slice(2)
-        } elif ($head = "ff" and $next >= 128) {
-            $text = $text.slice(2)
-        } else {
-            break
         }
     }
     return($text)
@@ -436,7 +441,7 @@ function oid(ctx, node) {
     $key = $lib.hex.encode($ctx.byts.slice($node.off, $node.end))
     $cached = $OIDCACHE.$key
     if $cached { return($cached) }
-    $nwarn = $lib.len($ctx.warnings)
+    $nwarn = $WARNED.count
     if ($node.end = $node.off) { $_fail(`Empty OBJECT IDENTIFIER at offset {$node.start}`) }
     $arcs = ([])
     $valu = (0)
@@ -469,7 +474,7 @@ function oid(ctx, node) {
     }
     if (not $fresh) { $_fail(`Truncated OBJECT IDENTIFIER at offset {$node.start}`) }
     $dotted = (".").join($arcs)
-    if ($lib.len($ctx.warnings) = $nwarn and $lib.len($OIDCACHE) < 10000) { $OIDCACHE.$key = $dotted }
+    if ($WARNED.count = $nwarn and $lib.len($OIDCACHE) < 10000) { $OIDCACHE.$key = $dotted }
     return($dotted)
 }
 
@@ -559,18 +564,23 @@ function _monthDays(year, month) {
     return((31))
 }
 
+// The RFC 5280 time forms. The length is checked too, since $ also matches before a final newline.
+$UTCFAST = "^[0-9]{12}Z$"
+$GENFAST = "^[0-9]{14}Z$"
+
 // Parse a UTCTime or GeneralizedTime to epoch millis.
 // RFC 5280 requires YYMMDDHHMMSSZ (UTCTime, 1950-2049) and YYYYMMDDHHMMSSZ (GeneralizedTime).
 // The other X.680 forms (no seconds, fractions, offsets, local time) are accepted with a warning.
 function time(ctx, node, validity=(false)) {
     $text = $ia5($ctx, $node)
 
-    // Fast path for the RFC 5280 forms, using Synapse's own time parsing.
-    if ($node.cls = 0 and $node.tag = $T_UTCTIME and $lib.len($text) = 13 and $text.endswith("Z")) {
+    // Fast path for the RFC 5280 forms, using Synapse's own time parsing. It ignores anything
+    // that isn't a digit ("25 01 01 12 " is a time to it), so the digits are checked first.
+    if ($node.cls = 0 and $node.tag = $T_UTCTIME and $lib.len($text) = 13 and $lib.regex.matches($UTCFAST, $text)) {
         if ($_dec($text.slice(0, 2)) >= 50) { $century = "19" } else { $century = "20" }
         ($ok, $millis) = $lib.trycast(time, `{$century}{$text.slice(0, 12)}`)
         if ($ok and $text.slice(10, 12) != "60") { return($millis) }
-    } elif ($node.cls = 0 and $node.tag = $T_GENTIME and $lib.len($text) = 15 and $text.endswith("Z") and $_dec($text.slice(0, 4)) >= 2050) {
+    } elif ($node.cls = 0 and $node.tag = $T_GENTIME and $lib.len($text) = 15 and $lib.regex.matches($GENFAST, $text) and $_dec($text.slice(0, 4)) >= 2050) {
         ($ok, $millis) = $lib.trycast(time, $text.slice(0, 14))
         if ($ok and $text.slice(12, 14) != "60") { return($millis) }
     }
@@ -578,7 +588,7 @@ function time(ctx, node, validity=(false)) {
     $where = `at offset {$node.start}`
 
     if ($node.cls = 0 and $node.tag = $T_UTCTIME) {
-        $m = $lib.regex.search("^([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})?(Z|[+-][0-9]{4})?$", $text)
+        $m = $lib.regex.search("^([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})?(Z|[+-][0-9]{4})?\\Z", $text)
         if ($m = null) { $_fail(`Invalid UTCTime "{$text}" {$where}`) }
         $year = $_dec($m.0)
         // RFC 5280 4.1.2.5.1: YY >= 50 is 19YY, YY < 50 is 20YY.
@@ -586,7 +596,7 @@ function time(ctx, node, validity=(false)) {
         ($mon, $day, $hour, $min, $sec, $zone) = ($m.1, $m.2, $m.3, $m.4, $m.5, $m.6)
         $frac = (null)
     } elif ($node.cls = 0 and $node.tag = $T_GENTIME) {
-        $m = $lib.regex.search("^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})?([0-9]{2})?([.,][0-9]+)?(Z|[+-][0-9]{4})?$", $text)
+        $m = $lib.regex.search("^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})?([0-9]{2})?([.,][0-9]+)?(Z|[+-][0-9]{4})?\\Z", $text)
         if ($m = null) { $_fail(`Invalid GeneralizedTime "{$text}" {$where}`) }
         $year = $_dec($m.0)
         ($mon, $day, $hour, $min, $sec, $frac, $zone) = ($m.1, $m.2, $m.3, $m.4, $m.5, $m.6, $m.7)
@@ -597,7 +607,10 @@ function time(ctx, node, validity=(false)) {
         $_fail(`Expected a UTCTime or GeneralizedTime, got {$_what($node)} {$where}`)
     }
 
-    if ($min = null) { $_warn($ctx, `Time without minutes {$where}`) $min = "00" }
+    // A fraction is of the smallest unit present (X.680 46.2): an hour, a minute or a second.
+    $unit = (1000)
+    if ($min = null) { $_warn($ctx, `Time without minutes {$where}`) $min = "00" $unit = (3600000) }
+    elif ($sec = null) { $unit = (60000) }
     if ($sec = null) { $_warn($ctx, `Time without seconds {$where}`) $sec = "00" }
 
     ($mon, $day, $hour, $min, $sec) = ($_dec($mon), $_dec($day), $_dec($hour), $_dec($min), $_dec($sec))
@@ -611,16 +624,18 @@ function time(ctx, node, validity=(false)) {
     $millis = ($millis * 1000)
 
     if ($frac != null) {
-        $digits = $frac.slice(1, 4)
-        while ($lib.len($digits) < 3) { $digits = `{$digits}0` }
-        $millis = ($millis + $_dec($digits))
+        // Nine digits are plenty for millis, the rest are dropped.
+        $digits = $frac.slice(1, 10)
+        $millis = ($millis + (($_dec($digits) * $unit) / (10 ** $lib.len($digits))))
     }
 
     if ($zone = null) {
         $_warn($ctx, `Local time without a time zone {$where}, read as UTC`)
     } elif ($zone != "Z") {
         $_warn($ctx, `Time with a UTC offset instead of Z {$where}`)
-        $offs = ((($_dec($zone.slice(1, 3)) * 60) + $_dec($zone.slice(3, 5))) * 60000)
+        ($offhour, $offmin) = ($_dec($zone.slice(1, 3)), $_dec($zone.slice(3, 5)))
+        if ($offhour > 23 or $offmin > 59) { $_fail(`UTC offset of time "{$text}" {$where} is out of range`) }
+        $offs = ((($offhour * 60) + $offmin) * 60000)
         if ($zone.slice(0, 1) = "+") { $millis = ($millis - $offs) } else { $millis = ($millis + $offs) }
     }
 
@@ -712,7 +727,7 @@ function name(ctx, node) {
     $der = $lib.hex.encode($ctx.byts.slice($node.start, $node.end))
     $cached = $NAMECACHE.$der
     if $cached { return($cached) }
-    $nwarn = $lib.len($ctx.warnings)
+    $nwarn = $WARNED.count
 
     $rdns = ([])
     $attrs = ({})
@@ -733,7 +748,7 @@ function name(ctx, node) {
 
     $parts.reverse()
     $retn = ({"dn": (",").join($parts), "attrs": $attrs, "rdns": $rdns, "der": $der})
-    if ($lib.len($ctx.warnings) = $nwarn and $lib.len($NAMECACHE) < 1000) { $NAMECACHE.$der = $retn }
+    if ($WARNED.count = $nwarn and $lib.len($NAMECACHE) < 1000) { $NAMECACHE.$der = $retn }
     return($retn)
 }
 
@@ -809,13 +824,14 @@ function _prefix(byts) {
     return($size)
 }
 
-function _ip(ctx, node) {
+// An iPAddress. Only name constraints (subtree) use an address and a netmask (RFC 5280
+// 4.2.1.10), anywhere else 8 or 32 bytes aren't an address.
+function _ip(ctx, node, subtree=(false)) {
     $byts = $ctx.byts.slice($node.off, $node.end)
     $size = $lib.len($byts)
     if ($size = 4) { return($_ipv4($byts)) }
     if ($size = 16) { return($ipv6($byts)) }
-    // Name constraints use an address and a netmask (RFC 5280 4.2.1.10).
-    if ($size = 8 or $size = 32) {
+    if ($subtree and ($size = 8 or $size = 32)) {
         $half = ($size / 2)
         $addr = $byts.slice(0, $half)
         $mask = $byts.slice($half)
@@ -835,11 +851,17 @@ function _ip(ctx, node) {
 // Parse a GeneralName. Returns [<type>, <value>]. The types match crypto:x509:san
 // (dns, email, uri, ip, dirname, registeredid, othername). othername values are
 // "<type-id>:<hex of the value's DER>", the same as cryptography's OtherName.
-function generalName(ctx, node) {
+// subtree is for a GeneralSubtree's base, where an iPAddress is an address and a netmask
+// (written as CIDR).
+function generalName(ctx, node, subtree=(false)) {
     if ($node.cls != 2 or $node.tag > 8) {
         $_fail(`Unknown GeneralName {$_what($node)} at offset {$node.start}`)
     }
     $type = $GNTYPES.($node.tag)
+    // rfc822Name, dNSName, URI, iPAddress and registeredID are primitive.
+    if ($node.cons and ($node.tag = 1 or $node.tag = 2 or $node.tag >= 6)) {
+        $_fail(`Constructed (BER) {$type} GeneralName at offset {$node.start}, which DER doesn't allow`)
+    }
     switch $node.tag {
         "0": {
             $parts = $kids($ctx, $node)
@@ -860,11 +882,8 @@ function generalName(ctx, node) {
             if ($lib.len($inner) != 1) { $_fail(`Malformed directoryName at offset {$node.start}`) }
             return(($type, $name($ctx, $inner.0).dn))
         }
-        "7": { return(($type, $_ip($ctx, $node))) }
-        "8": {
-            if ($node.cons) { $_fail(`Constructed registeredID at offset {$node.start}`) }
-            return(($type, $oid($ctx, $node)))
-        }
+        "7": { return(($type, $_ip($ctx, $node, subtree=$subtree))) }
+        "8": { return(($type, $oid($ctx, $node))) }
         // x400Address and ediPartyName are kept as the hex of their content.
         *: { return(($type, $lib.hex.encode($ctx.byts.slice($node.off, $node.end)))) }
     }
@@ -1214,10 +1233,12 @@ function _subtrees(ctx, node) {
         if ($tree.tag != $T_SEQ or $tree.cls != 0 or $tree.cons != (true)) { $expect($tree, $T_SEQ, "a GeneralSubtree") }
         $parts = $kids($ctx, $tree)
         if ($lib.len($parts) < 1) { $_fail("Empty GeneralSubtree") }
-        $item = ({"name": $generalName($ctx, $parts.0), "min": 0, "max": (null)})
+        $item = ({"name": $generalName($ctx, $parts.0, subtree=(true)), "min": 0, "max": (null)})
         for $part in $parts.slice(1) {
-            if ($part.cls = 2 and $part.tag = 0) { $item.min = $lib.hex.toint($_intHex($ctx, $part), signed=(true)) }
-            elif ($part.cls = 2 and $part.tag = 1) { $item.max = $lib.hex.toint($_intHex($ctx, $part), signed=(true)) }
+            // minimum [0] and maximum [1] are IMPLICIT INTEGERs.
+            if ($part.cls != 2 or $part.tag > 1 or $part.cons) { $_fail(`Unexpected {$_what($part)} in GeneralSubtree`) }
+            if ($part.tag = 0) { $item.min = $lib.hex.toint($_intHex($ctx, $part), signed=(true)) }
+            else { $item.max = $lib.hex.toint($_intHex($ctx, $part), signed=(true)) }
         }
         if ($item.min != 0) { $_warn($ctx, "GeneralSubtree minimum isn't 0") }
         if ($item.max != null) { $_warn($ctx, "GeneralSubtree has a maximum") }
@@ -1262,8 +1283,9 @@ function _scts(ctx, node) {
     return($retn)
 }
 
-// Parse one extension's value into retn (the certificate dict). ctx/node are the
-// extension value's own DER.
+// Parse one extension's value into retn, a dict of the certificate keys the extension sets.
+// extensions() copies them to the certificate if the whole extension parses, so one that fails
+// part way sets nothing. ctx/node are the extension value's own DER.
 function _extension(ctx, node, extoid, retn, ext) {
     switch $extoid {
         "2.5.29.17": { $retn.sans = $generalNames($ctx, $expect($node, $T_SEQ, "GeneralNames")) }
@@ -1313,6 +1335,7 @@ function _extension(ctx, node, extoid, retn, ext) {
         }
         "2.5.29.31": {
             $retn.crldps = $_distPoints($ctx, $node)
+            $retn.crls = ([])
             for $dp in $retn.crldps {
                 for $gname in $dp.full { if ($gname.0 = "uri") { $retn.crls.append($gname.1) } }
             }
@@ -1320,6 +1343,8 @@ function _extension(ctx, node, extoid, retn, ext) {
         "2.5.29.46": { $retn.freshestcrl = $_distPoints($ctx, $node) }
         "1.3.6.1.5.5.7.1.1": {
             $retn.aia = $_access($ctx, $node)
+            $retn.ocsp = ([])
+            $retn.caissuers = ([])
             for $desc in $retn.aia {
                 if ($desc.location.0 = "uri") {
                     if ($desc.method = "1.3.6.1.5.5.7.48.1") { $retn.ocsp.append($desc.location.1) }
@@ -1347,9 +1372,11 @@ function _extension(ctx, node, extoid, retn, ext) {
             $retn.policyconstraints = ({"requireexplicit": (null), "inhibitmapping": (null)})
             if ($node.tag != $T_SEQ or $node.cls != 0 or $node.cons != (true)) { $expect($node, $T_SEQ, "PolicyConstraints") }
             for $part in $kids($ctx, $node) {
+                // requireExplicitPolicy [0] and inhibitPolicyMapping [1] are IMPLICIT INTEGERs.
+                if ($part.cls != 2 or $part.tag > 1 or $part.cons) { $_fail(`Unexpected {$_what($part)} in PolicyConstraints`) }
                 $valu = $lib.hex.toint($_intHex($ctx, $part), signed=(true))
-                if ($part.cls = 2 and $part.tag = 0) { $retn.policyconstraints.requireexplicit = $valu }
-                elif ($part.cls = 2 and $part.tag = 1) { $retn.policyconstraints.inhibitmapping = $valu }
+                if ($part.tag = 0) { $retn.policyconstraints.requireexplicit = $valu }
+                else { $retn.policyconstraints.inhibitmapping = $valu }
             }
         }
         "2.5.29.33": {
@@ -1359,6 +1386,8 @@ function _extension(ctx, node, extoid, retn, ext) {
                 if ($map.tag != $T_SEQ or $map.cls != 0 or $map.cons != (true)) { $expect($map, $T_SEQ, "a policy mapping") }
                 $pair = $kids($ctx, $map)
                 if ($lib.len($pair) != 2) { $_fail("Policy mapping doesn't have 2 elements") }
+                $expect($pair.0, $T_OID, "an issuerDomainPolicy")
+                $expect($pair.1, $T_OID, "a subjectDomainPolicy")
                 $retn.policymappings.append(($oid($ctx, $pair.0), $oid($ctx, $pair.1)))
             }
         }
@@ -1425,7 +1454,9 @@ function extensions(ctx, node, retn) {
 
         try {
             ($subctx, $subnode) = $_sub($ctx, $byts)
-            $ext.parsed = $_extension($subctx, $subnode, $extoid, $retn, $ext)
+            $valus = ({})
+            $ext.parsed = $_extension($subctx, $subnode, $extoid, $valus, $ext)
+            for ($key, $valu) in $valus { $retn.$key = $valu }
         } catch * as err {
             $ext.error = $err.mesg
             $_warn($ctx, `Unable to parse extension {$extoid}: {$err.mesg}`)
@@ -1441,6 +1472,9 @@ function extensions(ctx, node, retn) {
 // Certificates
 // ---------------------------------------------------------------------------------------
 
+// Standard base64, with padding only at the end. \z isn't $: that also matches before a newline.
+$B64RE = '^[A-Za-z0-9+/]*={0,2}\Z'
+
 function _input(valu) {
     if ($lib.vars.type($valu) = "bytes") { return($valu) }
     if ($lib.vars.type($valu) != "str") { $_fail(`Expected bytes or a string, got {$lib.vars.type($valu)}`) }
@@ -1452,6 +1486,9 @@ function _input(valu) {
         $text = $m.0
     }
     $text = $lib.regex.replace('\s+', "", $text)
+    // $lib.base64.decode() skips characters outside the alphabet, which would parse other bytes
+    // than the ones given.
+    if (not $lib.regex.matches($B64RE, $text)) { $_fail("Invalid base64: characters outside the base64 alphabet") }
     try {
         return($lib.base64.decode($text, urlsafe=(false)))
     } catch * as err {
@@ -1556,9 +1593,11 @@ function _new(byts) {
 //
 // valu is DER bytes, a PEM string, or a base64 string. Returns a dict with:
 //   sha256, sha1, md5, size  The certificate's fingerprints and DER size (null for a TBSCertificate).
+//                            Trailing data after the certificate isn't hashed or counted.
 //   tbs                      A TBSCertificate's SHA-256 (null for a certificate).
 //   version                  The raw version (0 is v1, 2 is v3).
-//   serial                   Minimal two's complement hex (positive serials have no leading 00).
+//   serial                   Minimal two's complement hex (positive serials have no leading 00,
+//                            so 00ff80 is ff80).
 //   subject, issuer          {"dn": <RFC 4514>, "attrs": {<key>: [<values>]}, "rdns", "der"}.
 //   notbefore, notafter      Epoch millis.
 //   sigalgo                  {"oid", "name", "hash", "pss"?, "params"?}.
@@ -1614,10 +1653,16 @@ function parse(valu) {
     return($retn)
 }
 
+// A dotted quad without leading zeros. inet:ipv4 also takes ints ("12345678"), short forms
+// ("1.2" is 1.0.0.2), hex and octal ("010.1.1.1" is 8.1.1.1), which aren't addresses in a name.
+$IPV4RE = '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}\Z'
+// Only digits and dots: a number, a version or a malformed address, not a host name.
+$NUMERICRE = '^[0-9.]+\Z'
+
 function _fqdn(valu) {
     $valu = $valu.strip().lower().rstrip(".")
     if ($valu.startswith("*.")) { $valu = $valu.slice(2) }
-    if ($valu and $valu.find(".") != null and $valu.find(" ") = null and $valu.find("*") = null) {
+    if ($valu and $valu.find(".") != null and $valu.find(" ") = null and $valu.find("*") = null and not $lib.regex.matches($NUMERICRE, $valu)) {
         return($valu)
     }
     return()
@@ -1626,6 +1671,7 @@ function _fqdn(valu) {
 // Returns (4, <ipv4>), (6, <ipv6>), or (null, null).
 function _ipAddr(valu) {
     if ($valu.find(":") = null) {
+        if (not $lib.regex.matches($IPV4RE, $valu)) { return(((null), (null))) }
         ($ok, $norm) = $lib.trycast(inet:ipv4, $valu)
         if $ok { return(((4), $lib.repr(inet:ipv4, $norm))) }
     } else {
@@ -1638,6 +1684,8 @@ function _ipAddr(valu) {
 // Split SANs and the subject CNs into the crypto:x509:cert:identities:* props:
 // {"fqdns", "emails", "ipv4s", "ipv6s", "urls"}, each sorted and de-duplicated.
 // Wildcards (*.example.com) aren't valid inet:fqdn values, the base domain is used.
+// A CN is an email address if it has an @, an IPv4 if it's a dotted quad, an IPv6 if it has a
+// colon and is one, or else an FQDN if it looks like a host name. sans and cns can be null.
 function identities(sans, cns) {
     $sets = ({"fqdns": ({}), "emails": ({}), "ipv4s": ({}), "ipv6s": ({}), "urls": ({})})
 

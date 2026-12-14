@@ -44,11 +44,16 @@ $ids = $x509.identities($cert.sans, $cert.subject.attrs.cn)
 
 - `parse(valu)` - Parse a certificate, or a bare TBSCertificate (a CT log precertificate entry).
   `valu` is DER bytes, a PEM string (`CERTIFICATE`, `X509 CERTIFICATE` or `TRUSTED CERTIFICATE`
-  blocks), or a base64 string. Raises `BadCert` if the DER is too malformed to read.
+  blocks), or a base64 string. Raises `BadCert` if the DER is too malformed to read, or if a
+  string has characters outside the standard base64 alphabet (they aren't skipped).
 - `load(valu)` - The DER bytes of a PEM or base64 string (bytes are returned as they are).
 - `isTbs(byts)` - Whether DER bytes are a bare TBSCertificate instead of a certificate.
 - `identities(sans, cns)` - Split SANs and subject CNs into `fqdns`, `emails`, `ipv4s`, `ipv6s`
-  and `urls`, sorted and de-duplicated. Wildcard DNS names use their base domain.
+  and `urls`, sorted and de-duplicated. Wildcard DNS names use their base domain. A CN with an
+  `@` is an email address, a dotted quad (`192.0.2.1`) is an IPv4, and anything else that looks
+  like a host name is an FQDN. Names made only of digits and dots that aren't a dotted quad
+  (`12345678`, `1.2`, `010.1.1.1`) are not identities. `sans` and `cns` can be `null` (ex. a
+  certificate without a subject CN has no `$cert.subject.attrs.cn`).
 
 ### What `parse()` returns
 
@@ -56,10 +61,10 @@ Only Storm primitives: bytes are lowercase hex and times are epoch milliseconds.
 
 | Key | Value |
 |---|---|
-| `sha256`, `sha1`, `md5`, `size` | The certificate's fingerprints and DER size. `null` for a TBSCertificate. |
-| `tbs` | A TBSCertificate's SHA-256 (it has no fingerprints). `null` for a certificate. |
+| `sha256`, `sha1`, `md5`, `size` | The certificate's fingerprints and DER size. `null` for a TBSCertificate. They cover the certificate itself, not the input: bytes after the certificate (a `trailing data` warning) aren't hashed or counted, so they differ from the hashes of such an input. |
+| `tbs` | A TBSCertificate's SHA-256 (it has no fingerprints), also without any trailing data. `null` for a certificate. |
 | `version` | The raw version: `0` is v1, `2` is v3. |
-| `serial` | Minimal two's complement hex. Positive serials have no leading `00`. |
+| `serial` | Minimal two's complement hex. Positive serials are their big endian hex without the leading `00` DER adds for a high bit (`00ff8012` is `ff8012`), the value `crypto:x509:cert:serial` takes. Negative serials (a `Negative serial number` warning) keep only the `ff` bytes their sign needs. |
 | `subject`, `issuer` | `{"dn", "attrs", "rdns", "der"}`. `dn` is the RFC 4514 string, written exactly like Python cryptography's `rfc4514_string()`. `attrs` maps short keys (`cn`, `o`, `ou`, `c`, `st`, `l`, `email`, `dc`, ...) or dotted OIDs to lists of values. |
 | `notbefore`, `notafter` | Epoch millis. |
 | `sigalgo` | `{"oid", "name", "hash"}`, plus `pss` (RSASSA-PSS parameters) or `params`. |
@@ -81,15 +86,17 @@ FALSE, cA FALSE), negative and over-long serials, UTCTime without seconds, UTC o
 times, fractional seconds, leap seconds, GeneralizedTime validity dates before 2050, notBefore
 after notAfter, extensions outside v3, duplicate extensions (the first is used), trailing data,
 non-zero unused bits, strings that don't decode, mismatched signature algorithms, non-contiguous
-name constraint netmasks and odd sized iPAddress values. An extension that fails to parse gets an
-`error` and the rest of the certificate is still parsed.
+name constraint netmasks and odd sized iPAddress values (an address and netmask is only read as
+CIDR in name constraints, anywhere else it's kept as hex). An extension that fails to parse gets
+an `error`, sets none of its keys, and the rest of the certificate is still parsed.
 
 Some things always raise `BadCert`: indefinite (BER) lengths, constructed (BER) primitives,
-truncated DER, BIT STRINGs with more than 7 unused bits, invalid dates, and a missing or
-malformed TBSCertificate field.
+truncated DER, BIT STRINGs with more than 7 unused bits, invalid dates (including UTC offsets
+past `2359`), and a missing or malformed TBSCertificate field.
 
 Times follow RFC 5280: UTCTime years 50-99 are 19xx and 00-49 are 20xx, and
-`99991231235959Z` (no well-defined expiration) is year 9999. IPv6 addresses are written per
+`99991231235959Z` (no well-defined expiration) is year 9999. A GeneralizedTime fraction is of
+the smallest unit present (`2050123123.5Z` is 23:30:00). IPv6 addresses are written per
 RFC 5952, IPv4-mapped addresses as `::ffff:a.b.c.d`. TeletexString is decoded as Latin-1,
 BMPString as UTF-16 and UniversalString as UTF-32.
 
