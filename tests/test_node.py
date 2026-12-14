@@ -1,6 +1,10 @@
 """Tests for stormlibpp.node."""
 
 
+import copy
+import pickle
+
+import pytest
 import stormlibpp
 
 import synapse.tests.utils as s_test
@@ -117,3 +121,112 @@ class TestNode:
 #                     print(msgs)
 #                     self.stormHasNoErr(msgs)
 
+
+
+class TestNodeDefaults:
+    def test_defaults_not_shared(self):
+        one = stormlibpp.StormNode("inet:fqdn", "one.com")
+        two = stormlibpp.StormNode("inet:fqdn", "two.com")
+
+        one.nodedata["key"] = "valu"
+        one.tagprops["tag"] = {"prop": 1}
+        one.addTag("test")
+        one.addProp("zone", "one.com")
+
+        assert two.nodedata == {}
+        assert two.tagprops == {}
+        assert len(two.tags) == 0
+        assert len(two.props) == 0
+        assert two.pack() == (
+            ("inet:fqdn", "two.com"),
+            {"iden": "", "tags": {}, "props": {}, "tagprops": {}, "nodedata": {}},
+        )
+
+    def test_none_args(self):
+        node = stormlibpp.StormNode(
+            "inet:fqdn", "one.com", tags=None, props=None, nodedata=None, tagprops=None
+        )
+        assert node.nodevals == {
+            "iden": "", "tags": {}, "props": {}, "tagprops": {}, "nodedata": {}
+        }
+
+    def test_unpack_copies(self):
+        packed = copy.deepcopy(PACKED_NODE)
+        node = stormlibpp.StormNode.unpack(packed)
+
+        node.nodedata["key"] = "valu"
+        node.tagprops["test"] = {"score": 1}
+        node.addTag("new")
+        node.addProp("new", 1)
+
+        assert packed == PACKED_NODE
+        assert node.pack() != PACKED_NODE
+
+
+class TestItemContainer:
+    def test_copy(self):
+        tags = stormlibpp.node.Tags(test=(None, None), other=[1, 2])
+
+        shallow = copy.copy(tags)
+        assert isinstance(shallow, stormlibpp.node.Tags)
+        assert vars(shallow) == vars(tags)
+        shallow["new"] = 1
+        assert "new" not in tags
+        assert shallow["other"] is tags["other"]
+
+        deep = copy.deepcopy(tags)
+        assert isinstance(deep, stormlibpp.node.Tags)
+        assert vars(deep) == vars(tags)
+        assert deep["other"] is not tags["other"]
+
+    def test_copy_empty(self):
+        for func in (copy.copy, copy.deepcopy):
+            copied = func(stormlibpp.node.Props())
+            assert isinstance(copied, stormlibpp.node.Props)
+            copied["a"] = 1
+            assert copied["a"] == 1
+
+    def test_pickle(self):
+        props = stormlibpp.node.Props(name="dummy", enabled=1)
+        loaded = pickle.loads(pickle.dumps(props))
+        assert isinstance(loaded, stormlibpp.node.Props)
+        assert vars(loaded) == {"name": "dummy", "enabled": 1}
+
+    def test_copy_node(self):
+        node = stormlibpp.StormNode.unpack(PACKED_NODE)
+        copied = copy.deepcopy(node)
+        copied.addTag("new")
+        assert copied.pack() != node.pack()
+        assert node.pack() == PACKED_NODE
+
+    def test_missing_attr(self):
+        cont = stormlibpp.node.ItemContainer(a=1)
+        # dict methods are still available.
+        assert list(cont.keys()) == ["a"]
+        assert cont.get("b", 2) == 2
+        for name in ("nope", "_private", "__setstate_ex__"):
+            with pytest.raises(AttributeError, match="'ItemContainer' object has no"):
+                getattr(cont, name)
+
+    def test_len_and_bool(self):
+        cont = stormlibpp.node.ItemContainer()
+        assert len(cont) == 0
+        assert not cont
+        cont["a"] = None
+        assert len(cont) == 1
+        assert cont
+
+    def test_eq(self):
+        Tags = stormlibpp.node.Tags
+        assert Tags(a=1) == Tags(a=1)
+        assert Tags(a=1) != Tags(a=2)
+        assert Tags(a=1) != Tags()
+        assert Tags(a=1) == {"a": 1}
+        assert Tags(a=1) != stormlibpp.node.Props(a=1)
+        assert Tags(a=1) != [("a", 1)]
+
+    def test_repr(self):
+        cont = stormlibpp.node.Tags(name="a b", count=1, seen=(None, None))
+        assert repr(cont) == "Tags(name='a b', count=1, seen=(None, None))"
+        assert eval(repr(cont), {"Tags": stormlibpp.node.Tags}) == cont
+        assert repr(stormlibpp.node.Tags()) == "Tags()"

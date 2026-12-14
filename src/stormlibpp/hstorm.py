@@ -13,6 +13,10 @@ environment variable, or will be prompted for (``getpass`` is used as a default)
 The ``CORTEX_PASS`` environment variable may be used to give ``hstorm`` a password
 at runtime, otherwise one will be prompted for.
 
+The ``--token`` option authenticates with an API key instead of a user and password.
+The key is read from the ``CORTEX_TOKEN`` environment variable, and prompted for if
+that is empty.
+
 The ``--no-verify`` option tells the script to not check the Cortex's HTTPS cert.
 This is needed to connect to any test Cortex or a Cortex that otherwise doesn't
 use a trusted CA to sign HTTPS certificates.
@@ -23,12 +27,12 @@ import asyncio
 import argparse
 import sys
 
-from ._args import USER_PARSER, VERIFY_PARSER
-from .errors import HttpCortexLoginError
+from ._args import TOKEN_PARSER, USER_PARSER, VERIFY_PARSER
+from .errors import HttpCortexError
 from .httpcore import HttpCortex
 from .output import OUTP
 from .stormcli import start_storm_cli
-from .utils import get_cortex_creds
+from .utils import get_cortex_creds, get_cortex_token
 
 
 def get_args(argv: list[str]) -> argparse.Namespace:
@@ -48,6 +52,7 @@ def get_args(argv: list[str]) -> argparse.Namespace:
     args = argparse.ArgumentParser(
         prog="stormlibpp.hstorm",
         parents=[
+            TOKEN_PARSER,
             USER_PARSER,
             VERIFY_PARSER,
         ],
@@ -71,18 +76,34 @@ async def main(argv: list[str]) -> None | str:
     ----------
     argv : list[str]
         The unparsed CLI arguments for this script.
+
+    Returns
+    -------
+    None | str
+        An error message if the CLI couldn't log in to, or lost, the Cortex.
     """
 
     args = get_args(argv)
 
-    username, password = get_cortex_creds(args.user)
+    if args.token:
+        token = get_cortex_token(prompt=True)
+        username = password = ""
+        if not token:
+            return "Token wasn't set!"
+    else:
+        username, password = get_cortex_creds(args.user)
+        token = ""
 
     try:
         async with HttpCortex(
-            args.cortex, username, password, ssl_verify=not args.no_verify
+            args.cortex,
+            username,
+            password,
+            token=token,
+            ssl_verify=not args.no_verify,
         ) as hcore:
             await start_storm_cli(hcore, outp=OUTP, opts=args, onecmd=args.onecmd)
-    except HttpCortexLoginError as err:
+    except HttpCortexError as err:
         return str(err)
 
 

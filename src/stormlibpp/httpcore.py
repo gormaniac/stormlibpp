@@ -7,9 +7,10 @@ HTTP. For example, the ``hstorm`` CLI replaces a ``Cortex`` object with an
 
 
 import aiohttp
+import codecs
 import collections.abc
 import json
-from typing import Self
+from typing import Any, Self
 
 import synapse.lib.msgpack as s_msgpack
 
@@ -56,8 +57,10 @@ class HttpCortex:
 
     HttpCortex relies on an ``aiohttp.ClientSession`` underneath to make HTTP
     requests. This session needs to be closed to avoid errors at the end of
-    program execution. HttpCortex exposes a ``close`` method that must be called
-    when this object is no longer needed.
+    program execution. HttpCortex exposes a ``close`` method (an alias of ``stop``)
+    that must be called when this object is no longer needed. The session is created
+    the first time it's needed, so an HttpCortex can be created outside of a running
+    event loop.
 
     HttpCortex is an async context manager. It calls the ``login`` and ``close``
     methods for you upon entrance and exit of the object.
@@ -81,8 +84,7 @@ class HttpCortex:
         # callStorm can be used to get a single value instead of streaming results
         async with HttpCortex(...) as hcore:
             retn = await hcore.callStorm("$var = 'some val' return($var)")
-            if retn["status"]:
-                print(retn["result"])
+            print(retn)  # some val
 
     Parameters
     ----------
@@ -97,7 +99,9 @@ class HttpCortex:
         A token to authenticate with, instead of usr/pwd, by default `""`.
     default_opts : dict, optional
         The default Storm options to pass with every request made by this instance.
-        Set this to an empty dict to disable. By default `{"repr": True}`.
+        Options passed to a method are merged over these, so a default is only
+        replaced when a call sets the same option. Set this to an empty dict to
+        disable. By default (``None``) `{"repr": True}`.
     ssl_verify : bool, optional
         Whether to verify the Cortex's SSL certificate, by default `True`.
     """
@@ -108,23 +112,40 @@ class HttpCortex:
         usr: str = "",
         pwd: str = "",
         token: str = "",
-        default_opts: dict = {"repr": True},
+        default_opts: dict | None = None,
         ssl_verify: bool = True,
     ) -> None:
         self.url = url
         self.ssl_verify = ssl_verify
-        self.default_opts = default_opts
+        if default_opts is None:
+            default_opts = {"repr": True}
+        self.default_opts = dict(default_opts)
 
         self.usr = usr
         self.pwd = pwd
         self.token = token
 
-        # No total timeout, Storm queries can run for a long time.
-        self.sess = aiohttp.ClientSession(
-            self.url,
-            raise_for_status=True,
-            timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
-        )
+        self._sess: aiohttp.ClientSession | None = None
+
+    @property
+    def sess(self) -> aiohttp.ClientSession:
+        """The underlying ``aiohttp.ClientSession``, created on first use.
+
+        It must be first used from within a running event loop.
+        """
+
+        if self._sess is None:
+            # No total timeout, Storm queries can run for a long time.
+            # The Cortex's error responses carry a JSON body with the reason, so
+            # HTTP error statuses are handled by ``_resp_err``, not raise_for_status.
+            # An "unsafe" cookie jar accepts the session cookie from a Cortex that is
+            # addressed by IP, and still only sends it back to that host.
+            self._sess = aiohttp.ClientSession(
+                self.url,
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=30),
+            )
+        return self._sess
 
     async def __aenter__(self) -> Self:
         await self.login(close=True)
@@ -134,15 +155,15 @@ class HttpCortex:
         await self.stop()
 
     def _prep_payload(self, text: str, opts: dict | None = None) -> dict:
-        """Get a Storm payload dict, using this class' default opts if none passed.
+        """Get a Storm payload dict, with ``opts`` merged over this class' default opts.
 
         Parameters
         ----------
         text : str
             The Storm code to send in the payload.
         opts : dict | None, optional
-            Storm options to send in the payload. Uses the class' ``default_opts``
-            property if None. By default None.
+            Storm options to send in the payload. They are merged over the class'
+            ``default_opts`` property, which is used as is if None. By default None.
 
         Returns
         -------
@@ -150,9 +171,32 @@ class HttpCortex:
             The prepped payload contain the Storm code and options.
         """
 
-        if not opts:
-            opts = self.default_opts
-        return {"query": text, "opts": opts}
+        return {"query": text, "opts": {**self.default_opts, **(opts or {})}}
+
+    async def _resp_err(self, resp: aiohttp.ClientResponse) -> str:
+        """Describe an error response, using the Cortex's JSON error body if there is one."""
+
+        try:
+            item = await resp.json(content_type=None)
+        except Exception:
+            item = None
+
+        if isinstance(item, dict) and item.get("status") == "err":
+            return f"{item.get('code')}: {item.get('mesg')} (HTTP {resp.status})"
+        return f"HTTP {resp.status} {resp.reason}"
+
+    async def _resp_json(self, resp: aiohttp.ClientResponse) -> dict:
+        """Read a Cortex REST response, raise HttpCortexError if it isn't a success."""
+
+        if resp.status != 200:
+            raise HttpCortexError(await self._resp_err(resp))
+
+        item = await resp.json(content_type=None)
+        if not isinstance(item, dict) or item.get("status") != "ok":
+            if isinstance(item, dict) and item.get("status") == "err":
+                raise HttpCortexError(f"{item.get('code')}: {item.get('mesg')}")
+            raise HttpCortexError(f"Unexpected response: {item!r}")
+        return item
 
     async def addFeedData(
         self,
@@ -181,9 +225,9 @@ class HttpCortex:
         Raises
         ------
         HttpCortexError
-            If an exception is raised when making an HTTP request to the Cortex.
-            This will likely either be from an HTTP error, a connection error,
-            or an error decoding the JSON response.
+            If an exception is raised when making an HTTP request to the Cortex,
+            or the Cortex responds with an error (its code and message are in
+            the exception's message).
         """
 
         url = "/api/v1/feed"
@@ -197,15 +241,16 @@ class HttpCortex:
             data["name"] = name
 
         try:
-            async with self.sess.post(url, json=data, ssl=self.ssl_verify) as resp:
-                data = await resp.json()
-                return data
+            async with self.sess.post(
+                url, json=data, ssl=self.ssl_verify, allow_redirects=False
+            ) as resp:
+                return await self._resp_json(resp)
         except Exception as err:
             raise HttpCortexError(
                 f"Unable to feed nodes to {self.url}: {err}", err
             ) from err
 
-    async def callStorm(self, text: str, opts: dict | None = None) -> dict:
+    async def callStorm(self, text: str, opts: dict | None = None) -> Any:
         """Execute a Storm query and return the value passed to a Storm return() call.
 
         Parameters
@@ -217,18 +262,18 @@ class HttpCortex:
 
         Returns
         -------
-        dict
-            The response from the Cortex's HTTP API. It contains 2 keys::
-
-                result
-                status
+        Any
+            The value passed to ``return()``, like ``synapse.cortex.Cortex.callStorm``.
+            ``None`` if the Storm code doesn't return anything. This is the
+            ``result`` of the HTTP API's response, not the whole
+            ``{"status": ..., "result": ...}`` dict that older versions returned.
 
         Raises
         ------
         HttpCortexError
-            If an exception is raised when making an HTTP request to the Cortex.
-            This will likely either be from an HTTP error, a connection error,
-            or an error decoding the JSON response.
+            If an exception is raised when making an HTTP request to the Cortex,
+            or the Cortex responds with an error, ex. the Storm code raised (the
+            error's code and message are in the exception's message).
         """
 
         url = "/api/v1/storm/call"
@@ -236,9 +281,10 @@ class HttpCortex:
         data = self._prep_payload(text, opts=opts)
 
         try:
-            async with self.sess.get(url, json=data, ssl=self.ssl_verify) as resp:
-                data = await resp.json()
-                return data
+            async with self.sess.get(
+                url, json=data, ssl=self.ssl_verify, allow_redirects=False
+            ) as resp:
+                return (await self._resp_json(resp)).get("result")
         except Exception as err:
             raise HttpCortexError(
                 f"Unable to call storm on {self.url}: {err}", err
@@ -246,7 +292,7 @@ class HttpCortex:
 
     async def exportStorm(
             self, text: str, opts: dict | None = None
-        ) -> collections.abc.AsyncGenerator[bytes, None]:
+        ) -> collections.abc.AsyncGenerator[NodeTuple, None]:
         """Export packed nodes returned by a given query using ``/api/v1/storm/export``.
 
         Parameters
@@ -260,16 +306,16 @@ class HttpCortex:
 
         Yields
         ------
-        bytes
-            The packed nodes returned by the query. Yielded in chunks for
-            large sets of nodes.
+        NodeTuple
+            Each packed node returned by the query, like
+            ``synapse.cortex.Cortex.exportStorm``. Nodes are yielded as they are
+            streamed by the Cortex.
 
         Raises
         ------
         HttpCortexError
-            If an exception is raised when making an HTTP request to the Cortex.
-            This will likely either be from an HTTP error, a connection error,
-            or an error reading the response.
+            If an exception is raised when making an HTTP request to the Cortex,
+            the Cortex responds with an error, or the response can't be read.
         """
 
         url = "/api/v1/storm/export"
@@ -277,9 +323,17 @@ class HttpCortex:
         payload = self._prep_payload(text, opts=opts)
 
         try:
-            async with self.sess.get(url, json=payload, ssl=self.ssl_verify) as resp:
-                data = await resp.read()
-                yield s_msgpack.un(data)
+            async with self.sess.get(
+                url, json=payload, ssl=self.ssl_verify, allow_redirects=False
+            ) as resp:
+                if resp.status != 200:
+                    raise HttpCortexError(await self._resp_err(resp))
+
+                # The body is a stream of msgpack encoded nodes, one after another.
+                unpk = s_msgpack.Unpk()
+                async for byts in resp.content.iter_any():
+                    for _, node in unpk.feed(byts):
+                        yield node
         except Exception as err:
             raise HttpCortexError(f"Unable to export nodes: {err}", err) from err
 
@@ -291,7 +345,11 @@ class HttpCortex:
         Sets the cookie returned by the Cortex in the underlying ``ClientSession``.
         Ignores the expiration date because there was errors adding the
         ``SimpleCookie`` to the session's ``CookieJar``. Instead we use the
-        raw cookie value, without options set by the server.
+        raw cookie value, without options set by the server. The cookie is only
+        sent back to the Cortex's host.
+
+        If the Cortex rejects the login, the raised ``HttpCortexLoginError`` has the
+        Cortex's error code and message, ex. ``Login error (AuthDeny): Incorrect password.``
 
         Cortex cookies expire after 2 weeks. So this object shouldn't live
         longer than that without calling this method again.
@@ -316,19 +374,30 @@ class HttpCortex:
     async def _login(self):
 
         if self.token:
-            self.sess.headers.add("X-API-KEY", self.token)
+            self.sess.headers["X-API-KEY"] = self.token
 
         elif self.usr and self.pwd:
             info = {"user": self.usr, "passwd": self.pwd}
             url = "/api/v1/login"
 
             try:
-                async with self.sess.post(url, json=info, ssl=self.ssl_verify) as resp:
-                    item = await resp.json()
+                async with self.sess.post(
+                    url, json=info, ssl=self.ssl_verify, allow_redirects=False
+                ) as resp:
+                    try:
+                        item = await resp.json(content_type=None)
+                    except ValueError:
+                        item = None
             except Exception as err:
                 raise HttpCortexLoginError(
                     f"Error making login request to {self.url}: {err}", err
                 ) from err
+
+            if not isinstance(item, dict):
+                raise HttpCortexLoginError(
+                    f"Login error: unexpected response from {self.url} "
+                    f"(HTTP {resp.status} {resp.reason})"
+                )
 
             if item.get("status") != "ok":
                 code = item.get("code")
@@ -342,7 +411,10 @@ class HttpCortex:
                     "Successfully authenticated but Synapse did not send session cookie"
                 )
 
-            self.sess.cookie_jar.update_cookies({"sess": session_cookie.value})
+            # Keep the cookie scoped to the Cortex that set it.
+            self.sess.cookie_jar.update_cookies(
+                {"sess": session_cookie.value}, response_url=resp.url
+            )
 
         else:
             raise HttpCortexLoginError(f"No user/pass or API key passed to HTTPCortex!")
@@ -350,7 +422,10 @@ class HttpCortex:
     async def stop(self) -> None:
         """Stop this instance by closing its HTTP session."""
 
-        await self.sess.close()
+        if self._sess is not None:
+            await self._sess.close()
+
+    close = stop
 
     async def storm(
         self, text: str, opts: dict | None = None, tuplify: bool = True
@@ -382,9 +457,12 @@ class HttpCortex:
         Raises
         ------
         HttpCortexError
-            If an exception is raised when making an HTTP request to the Cortex.
-            This will likely either be from an HTTP error, a connection error,
-            or an error decoding the JSON response.
+            If an exception is raised when making an HTTP request to the Cortex,
+            or the Cortex responds with an error (its code and message are in
+            the exception's message).
+        HttpCortexJsonError
+            If the response isn't a stream of JSON docs, or it ends part way
+            through one.
         """
 
         url = "/api/v1/storm"
@@ -392,47 +470,53 @@ class HttpCortex:
         data = self._prep_payload(text, opts=opts)
 
         try:
-            async with self.sess.get(url, json=data, ssl=self.ssl_verify) as resp:
-                buf = b""
+            async with self.sess.get(
+                url, json=data, ssl=self.ssl_verify, allow_redirects=False
+            ) as resp:
+                if resp.status != 200:
+                    raise HttpCortexError(await self._resp_err(resp))
+
+                # The Cortex streams JSON docs back to back. It sends one per HTTP
+                # chunk, but nothing guarantees they reach us that way (ex. a proxy
+                # may re-chunk the stream). So buffer the decoded text and yield
+                # each complete JSON doc found in it.
+                buf = ""
+                jsondec = json.JSONDecoder()
+                utf8dec = codecs.getincrementaldecoder("utf-8")()
+
                 async for byts, chunkend in resp.content.iter_chunks():
-                    # If there's no byts in the response, we've read everything.
-                    if not byts:
-                        break
+                    # A multi-byte character may be split between reads.
+                    buf += utf8dec.decode(byts)
 
-                    # Add the response chunk to the buffer.
-                    buf += byts
-
-                    # If we're not at the end of a chunk, keep filling the buffer.
-                    if not chunkend:
+                    # Only try to decode when a doc may have just ended. This keeps
+                    # us from re-parsing a large doc for each piece of it we read.
+                    if not chunkend and b"\n" not in byts:
                         continue
 
-                    # If we're here, we're at the end of a chunk and ready to load it.
-                    try:
-                        data = json.loads(buf)
-                    except json.JSONDecodeError as err:
-                        # TODO - Add a retry count here or something to not get stuck in loop?
-                        # HACK - This is the only way I found to fix a bug - may require reworking.
-                        # Since we're chunking the response, occasionally we get part of a JSON
-                        # doc instead of all of it, which will cause this error. Try reading more
-                        # chunks until there's a readable JSON doc.
-                        # This happens most often when very large nodes are returned by a Cortex.
-                        err_str = str(err)
-                        if (
-                            "Unterminated string starting at" in err_str
-                            or err_str.startswith("Expecting")
-                        ):
-                            continue
+                    while buf := buf.lstrip():
+                        try:
+                            mesg, eoff = jsondec.raw_decode(buf)
+                        except json.JSONDecodeError:
+                            # An incomplete doc, read more of the stream.
+                            break
+
+                        buf = buf[eoff:]
+
+                        if tuplify:
+                            yield s_msgpack.deepcopy(mesg)
                         else:
-                            raise err
+                            yield mesg
 
-                    # Reset the buffer so it can be reused for the next group of chunks.
-                    buf = b""
+                # Whatever is left when the stream ends should be whole docs.
+                buf += utf8dec.decode(b"", final=True)
+                while buf := buf.lstrip():
+                    mesg, eoff = jsondec.raw_decode(buf)
+                    buf = buf[eoff:]
 
-                    # Yield each deserialized JSON response.
                     if tuplify:
-                        yield s_msgpack.deepcopy(data)
+                        yield s_msgpack.deepcopy(mesg)
                     else:
-                        yield data
+                        yield mesg
 
         except json.JSONDecodeError as err:
             raise HttpCortexJsonError(
@@ -440,8 +524,6 @@ class HttpCortex:
             ) from err
 
         except Exception as err:
-            if isinstance(err, KeyboardInterrupt) or isinstance(err, SystemExit):
-                raise err
             raise HttpCortexError(
                 f"Unable to execute storm on {self.url}: {err}", err
             ) from err

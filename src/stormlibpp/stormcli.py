@@ -12,6 +12,8 @@
 """Methods related to using the synapse.tools.storm Storm CLI."""
 
 
+import argparse
+
 import synapse.tools.storm._cli as s_storm
 
 
@@ -31,15 +33,23 @@ async def start_storm_cli(core, outp, opts, onecmd=[]):
         a Telepath proxy to a Cortex, an HttpCortex object, or any Cortex subclass.
     outp : file-like object
         The output stream for the Storm CLI.
-    opts : dict
-        A dictionary of options to configure the Storm CLI.
-        See the Synapse documentation on Storm Opts. StormLib++ code uses this to set
-        the ``view`` option for the Storm CLI rather than making it a separate param.
+    opts : dict | argparse.Namespace | None
+        The options to configure the Storm CLI with, either as a dict or as an object
+        with attributes (ex. parsed CLI arguments). These options are used, all are
+        optional: ``view`` is the iden of the View the CLI runs Storm in (the user's
+        default View if not set), ``optsfile`` is the path of a Yaml file with Storm
+        Opts to use. StormLib++ code uses this to set the ``view`` option for the
+        Storm CLI rather than making it a separate param.
     onecmd : list, optional
         A Storm command to run and exit, by default [].
     """
 
-    async with await s_storm.StormCli.anit(core, outp=outp, opts=opts) as cli:
+    # StormCli reads these as attributes, and expects all of them to be set.
+    if not isinstance(opts, dict):
+        opts = {name: getattr(opts, name, None) for name in ("optsfile", "view")}
+    cliopts = argparse.Namespace(optsfile=opts.get("optsfile"), view=opts.get("view"))
+
+    async with await s_storm.StormCli.anit(core, outp=outp, opts=cliopts) as cli:
 
         if onecmd:
             await cli.runCmdLine(onecmd)

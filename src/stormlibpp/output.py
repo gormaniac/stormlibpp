@@ -75,20 +75,22 @@ def handle_err(mesg: tuple, storm_raise: bool = True) -> None:
     mesg : tuple
         The message tuple
     storm_raise : bool, optional
-        Raises errors streamed from Storm in the Python runtime, by default True.
+        Raises ``stormlibpp:exit`` errors streamed from Storm in the Python runtime,
+        by default True. Every other error is only printed.
 
     Raises
     ------
     StormRaiseError
-        The error streamed from Storm, only raised if ``storm_raise = True``.
+        If the error was raised in Storm with ``$lib.raise(stormlibpp:exit, ...)``.
+        Only raised if ``storm_raise = True``.
     """
     err = mesg[1]
     if err[0] == "BadSyntax":
         pos = err[1].get("at", None)
         text = err[1].get("text", None)
-        tlen = len(text)
         mesg = err[1].get("mesg", None)
         if pos is not None and text is not None and mesg is not None:
+            tlen = len(text)
             text = text.replace("\n", " ")
             # Handle too-long text
             if tlen > 60:
@@ -119,6 +121,7 @@ def handle_msg(
     print_skips: list[str] = [],
     print_fini: bool = True,
     logfd: io.BufferedRandom = None,
+    storm_raise: bool = True,
 ) -> None:
     """Process a message streamed from the Storm runtime for cli applications.
 
@@ -147,6 +150,14 @@ def handle_msg(
     logfd : io.BufferedRandom, optional
         A log file descriptor to write messages in JSON format, by default None.
         Message types in print_skips are also not logged.
+    storm_raise : bool, optional
+        Whether an ``err`` message for a ``stormlibpp:exit`` error raised in Storm
+        raises a ``StormRaiseError`` (see ``handle_err()``), by default True.
+
+    Raises
+    ------
+    StormRaiseError
+        If ``storm_raise`` is True and the message is a ``stormlibpp:exit`` error.
     """
     # TODO - Ensure this is still up to date with the latest Storm CLI code.
     mtyp = mesg[0]
@@ -231,13 +242,13 @@ def handle_msg(
 
     elif mtyp == "warn":
         info = mesg[1]
-        warn = info.pop("mesg", "")
-        xtra = ", ".join([f"{k}={v}" for k, v in info.items()])
+        warn = info.get("mesg", "")
+        xtra = ", ".join([f"{k}={v}" for k, v in info.items() if k != "mesg"])
         if xtra:
             warn = " ".join([warn, xtra])
         OUTP.printf(f"WARNING: {warn}")
 
     elif mtyp == "err":
-        handle_err(mesg)
+        handle_err(mesg, storm_raise=storm_raise)
 
     log_storm_msg(logfd, mesg)

@@ -10,6 +10,7 @@ import synapse.tests.utils as s_test
 from stormlibpp.svc import (
     RetnApi,
     SvcError,
+    _kind,
     checkGuid,
     checkName,
     errRetn,
@@ -100,6 +101,48 @@ class TestErrRetn:
         assert retn["mesg"] == "Unexpected error: KeyError: 'k'"
         assert "Api.lookup" in caplog.text
         assert caplog.records[0].exc_info
+
+    def test_input_logged(self, caplog):
+        # A ValueError/TypeError may be a bug in the service, so it has to be in the logs.
+        try:
+            int("x")
+        except ValueError as err:
+            with caplog.at_level(logging.WARNING, logger="stormlibpp.svc"):
+                retn = errRetn(err, name="Api.lookup")
+        assert retn["mesg"].startswith("Invalid input: invalid literal for int()")
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.WARNING
+        assert caplog.records[0].exc_info
+        assert "Invalid input to Api.lookup." in caplog.text
+        assert "test_svc.py" in caplog.text
+
+    def test_expected_not_logged(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="stormlibpp.svc"):
+            errRetn(SvcError("Nope."))
+            errRetn(s_exc.BadArg(mesg="Bad arg here."))
+            errRetn(s_exc.AuthDeny(mesg="Denied."))
+        assert not caplog.records
+
+    def test_redact_log(self, caplog):
+        def redact(mesg):
+            return mesg.replace("abc", "***")
+
+        with caplog.at_level(logging.WARNING, logger="stormlibpp.svc"):
+            try:
+                raise RuntimeError("GET /?key=abc failed")
+            except RuntimeError as err:
+                retn = errRetn(err, redact=redact, name="Api.lookup")
+            errRetn(ValueError("bad key=abc"), redact=redact)
+
+        assert retn["mesg"] == "Unexpected error: RuntimeError: GET /?key=*** failed"
+        assert "abc" not in caplog.text
+        assert "Unexpected error in Api.lookup." in caplog.text
+        assert "RuntimeError: GET /?key=*** failed" in caplog.text
+        assert "Traceback" in caplog.text
+        assert "ValueError: bad key=***" in caplog.text
+        for record in caplog.records:
+            assert "abc" not in record.getMessage()
+            assert not record.exc_info
 
     def test_redact(self):
         retn = errRetn(SvcError("key=abc"), redact=lambda m: m.replace("abc", "***"))
@@ -196,6 +239,88 @@ class TestRetnApi(s_test.SynTest):
         assert getattr(Api.lookup, "_retn_guarded", False)
         assert Api.lookup.__wrapped__.__qualname__.endswith("Api.lookup")
 
+    async def test_inherited_hand_written_wins(self):
+        class Parent(RetnApi):
+            RETN_METHS = ("lookup",)
+            GENR_METHS = ("export",)
+
+            def __init__(self, cell):
+                self.cell = cell
+
+            async def lookup(self, valu):
+                if valu == "deny":
+                    raise s_exc.AuthDeny(mesg="Not allowed.")
+                return BoolRetn(status=True, mesg="custom", data=True)
+
+            async def export(self, count):
+                yield BoolRetn(status=True, mesg="custom", data=True)
+
+        class Child(Parent):
+            async def extra(self):
+                return BoolRetn(status=True, mesg="", data=True)
+
+        class GrandChild(Child):
+            pass
+
+        for cls in (Child, GrandChild):
+            assert "lookup" not in vars(cls)
+            assert "export" not in vars(cls)
+            assert cls.lookup is Parent.lookup
+
+            api = cls(FakeCell())
+            assert (await api.lookup("x"))["mesg"] == "custom"
+            assert (await api.lookup("deny"))["mesg"] == "Not allowed."
+            assert [i["mesg"] async for i in api.export(3)] == ["custom"]
+
+    async def test_inherited_generated(self):
+        class Child(FakeApi):
+            pass
+
+        class Moved(FakeApi):
+            RETN_METHS = ()
+            GENR_METHS = ("lookup", "export")
+
+        class Custom(FakeApi):
+            async def lookup(self, valu):
+                return BoolRetn(status=True, mesg="custom", data=True)
+
+        assert (await Child(FakeCell()).lookup("x"))["data"] == {"valu": "x"}
+        assert _kind(Moved.lookup) == "genr"
+        assert (await Custom(FakeCell()).lookup("x"))["mesg"] == "custom"
+
+    def test_bad_meth_names(self):
+        for name in ("_private", "__init__", "getCellInfo"):
+            with pytest.raises(TypeError, match="private or a CellApi method"):
+
+                class Api(RetnApi):
+                    RETN_METHS = (name,)
+
+            with pytest.raises(TypeError, match="private or a CellApi method"):
+
+                class GenrApi(RetnApi):
+                    GENR_METHS = (name,)
+
+    async def test_static_and_class_methods(self):
+        class Api(RetnApi):
+            @staticmethod
+            async def static(valu):
+                return valu
+
+            @classmethod
+            async def klass(cls, valu):
+                return (cls.__name__, valu)
+
+            @staticmethod
+            async def staticGenr(count):
+                for i in range(count):
+                    yield i
+
+        api = Api()
+        assert await api.static(1) == 1
+        assert await Api.static(1) == 1
+        assert await api.klass(1) == ("Api", 1)
+        assert [i async for i in api.staticGenr(2)] == [0, 1]
+
     def test_both_lists(self):
         with pytest.raises(TypeError, match="RETN_METHS and GENR_METHS"):
 
@@ -277,6 +402,8 @@ class TestPaths:
             "a\\b",
             "a\x00",
             "x" * 129,
+            "rule-1.yar\n",
+            "a\nb",
             None,
             1,
         ):
@@ -286,7 +413,7 @@ class TestPaths:
     def test_check_guid(self):
         guid = "a" * 32
         assert checkGuid(guid) == guid
-        for bad in ("A" * 32, "a" * 31, "../" + "a" * 29, None):
+        for bad in ("A" * 32, "a" * 31, "a" * 33, "../" + "a" * 29, "a" * 32 + "\n", None):
             with pytest.raises(SvcError, match="rule id"):
                 checkGuid(bad, "rule id")
 

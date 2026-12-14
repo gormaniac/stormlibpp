@@ -5,6 +5,8 @@ import json
 import os
 import sys
 
+import yaml
+
 import synapse.common as s_common
 import synapse.exc as s_exc
 import synapse.tools.storm.pkg.gen as s_genpkg
@@ -51,7 +53,8 @@ class StormPkg:
     - Stores the package definition ``dict`` in the ``pkdef`` property.
 
     - If ``check_syntax`` is True, all Storm code that is loaded in the ``pkdef``
-      is passed to Synapse's Storm parser to check for Storm syntax errors.
+      (commands, modules, ``onload`` and ``inits`` queries) is passed to Synapse's
+      Storm parser to check for Storm syntax errors.
       Any errors are raised as a ``StormPkgSyntaxError`` exception.
     
     Usage
@@ -127,7 +130,8 @@ class StormPkg:
     Raises
     ------
     StormPkgBadDefError
-        If the package proto either has an invalid schema or bad value.
+        If the package proto either has an invalid schema or bad value, or isn't
+        valid Yaml.
     StormPkgNoProtoError
         If the proto Yaml file cannot be loaded. This can happen if the file name
         will not match ``self.default_name`` but ``proto_name`` is not set.
@@ -149,7 +153,7 @@ class StormPkg:
         check_syntax: bool = True,
         proto_dir: str | None = None,
     ) -> None:
-        if StormPkg not in self.__class__.__bases__:
+        if type(self) is StormPkg:
             raise RuntimeError("StormPkg must be subclassed.")
 
         self.default_name = self.__class__.__name__.lower()
@@ -161,11 +165,18 @@ class StormPkg:
         else:
             try:
                 resolved_path = sys.modules[self.__class__.__module__].__file__
-            except AttributeError as err:
+            except (AttributeError, KeyError) as err:
                 raise errors.StormPkgResolveError(
                     "Unable to automatically resolve the package proto's directory. "
                     "Try passing proto_dir."
                 ) from err
+
+            # Some modules have no file, ex. namespace packages.
+            if not resolved_path:
+                raise errors.StormPkgResolveError(
+                    "Unable to automatically resolve the package proto's directory. "
+                    "Try passing proto_dir."
+                )
 
             self.proto_dir = utils.absjoin(
                 os.path.dirname(resolved_path),
@@ -202,6 +213,7 @@ class StormPkg:
             s_exc.BadArg,
             s_exc.BadPkgDef,
             s_exc.SchemaViolation,
+            yaml.YAMLError,
         ) as err:
             raise errors.StormPkgBadDefError(
                 "The specified package proto was invalid."
@@ -230,7 +242,7 @@ class StormPkg:
             the Cortex for all other files too.
         """
 
-        for stormname, code in self.storm().items():
+        for stormname, code in self._storm_items():
             try:
                 utils.chk_storm_syntax(code)
             except errors.StormSyntaxError as err:
@@ -238,6 +250,28 @@ class StormPkg:
                     f"{stormname} from {self.proto_name}.yaml has a Storm "
                     f"syntax error: {err}"
                 ) from err
+
+    def _storm_items(self) -> list[tuple[str, str]]:
+        """A description and the code of each piece of Storm this package defines.
+
+        Unlike ``storm()``, a command and a module with the same name are both listed,
+        and the ``onload`` and ``inits`` queries are included.
+        """
+
+        items = []
+        for kind, defs in (("command", self.cmds()), ("module", self.mods())):
+            for item in defs:
+                if "name" in item and "storm" in item:
+                    items.append((f"The {item['name']} {kind}", item["storm"]))
+
+        if isinstance(self.pkgdef.get("onload"), str):
+            items.append(("onload", self.pkgdef["onload"]))
+
+        for init in (self.pkgdef.get("inits") or {}).get("versions", []):
+            if "query" in init:
+                items.append((f"The {init.get('name')} init", init["query"]))
+
+        return items
 
     def cmds(self) -> list[dict]:
         """The full definitions of the commands this package defines."""
@@ -253,7 +287,8 @@ class StormPkg:
         """The Storm code this package defines.
 
         Iterates over the dicts from ``cmds()`` + ``mods()`` to map all names
-        to the Storm code each dict defines in the ``storm`` key.
+        to the Storm code each dict defines in the ``storm`` key. If a command
+        and a module share a name, only the module's code is in the dict.
 
         Returns
         -------

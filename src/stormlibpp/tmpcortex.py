@@ -80,12 +80,10 @@ async def main():
         print(MAIN_HELP)
         sys.exit()
 
-    async with getTempCortexWithArgs(conf={"https:port": 4443}) as proxy:
-        try:
-            while True:
-                pass
-        except Exception as err:
-            raise err
+    async with getTempCortexWithArgs(conf={"https:port": 4443}):
+        # Wait (until the process is interrupted) without blocking the event loop,
+        # which the Cortex needs to answer requests.
+        await asyncio.Event().wait()
 
 
 if __name__ == "__main__":

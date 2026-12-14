@@ -20,6 +20,8 @@ A typical service API::
         RETN_ERRORS = (MySvcApiError,)       # Errors returned with their own message
 
         def _retnRedact(self, mesg: str) -> str:
+            if not self.cell.apikey:         # Nothing to scrub when it isn't set
+                return mesg
             return mesg.replace(self.cell.apikey, "<redacted>")
 
         async def setApiKey(self, apikey):   # Hand-written methods are guarded too
@@ -32,9 +34,9 @@ import inspect
 import logging
 import pathlib
 import re
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 
-import synapse.common as s_common
 import synapse.exc as s_exc
 import synapse.lib.cell as s_cell
 
@@ -68,6 +70,19 @@ def _mesg(err: Exception) -> str:
     return mesg if isinstance(mesg, str) and mesg else str(err)
 
 
+def _logErr(
+    level: int, text: str, name: str, err: Exception, redact: Callable[[str], str] | None
+) -> None:
+    """Log an error with its traceback, which is passed through ``redact`` when it's set."""
+
+    name = name or "a service call"
+    if redact is None:
+        logger.log(level, text, name, exc_info=err)
+    else:
+        tback = "".join(traceback.format_exception(err))
+        logger.log(level, f"{text}\n%s", name, redact(tback))
+
+
 def errRetn(
     err: Exception,
     *,
@@ -79,21 +94,26 @@ def errRetn(
 
     - An error that is one of ``errors``, or a Synapse ``AuthDeny`` (ex. from ``adminapi()``),
       returns its own message (``err.mesg`` when set).
-    - A bad input error (``INPUT_ERRORS``) returns ``Invalid input: <error>``.
+    - A bad input error (``INPUT_ERRORS``) returns ``Invalid input: <error>``. A
+      ``ValueError`` or ``TypeError`` may also be a bug in the service, so those are
+      logged as a warning with their traceback.
     - Anything else is unexpected: it's logged with its traceback, and returns
       ``Unexpected error: <type>: <error>``.
 
-    ``redact`` is applied to every message, ex. to strip an API key that an HTTP library
-    put in an error. ``name`` names the failed call in the log message.
+    ``redact`` is applied to every message, and to the tracebacks that are logged, ex. to
+    strip an API key that an HTTP library put in an error. ``name`` names the failed call
+    in the log message.
     """
 
     errors = tuple(errors)
     if (errors and isinstance(err, errors)) or isinstance(err, s_exc.AuthDeny):
         mesg = _mesg(err)
     elif isinstance(err, INPUT_ERRORS):
+        if not isinstance(err, s_exc.SynErr):
+            _logErr(logging.WARNING, "Invalid input to %s.", name, err, redact)
         mesg = f"Invalid input: {_mesg(err)}"
     else:
-        logger.error("Unexpected error in %s.", name or "a service call", exc_info=err)
+        _logErr(logging.ERROR, "Unexpected error in %s.", name, err, redact)
         mesg = f"Unexpected error: {type(err).__name__}: {_mesg(err)}"
     if redact is not None:
         mesg = redact(mesg)
@@ -183,6 +203,7 @@ def _retnMeth(cls, name: str):
     meth.__qualname__ = f"{cls.__qualname__}.{name}"
     meth.__doc__ = f"Call the cell's {name}() and return a TelepathRetn."
     meth._retn_guarded = True
+    meth._retn_generated = True
     return meth
 
 
@@ -200,6 +221,7 @@ def _genrMeth(cls, name: str):
         f"Yield the items of the cell's {name}(), each wrapped in a TelepathRetn."
     )
     meth._retn_guarded = True
+    meth._retn_generated = True
     return meth
 
 
@@ -228,9 +250,15 @@ class RetnApi:
 
     Override ``_retnRedact()`` to scrub secrets from every error message.
 
-    A name in ``RETN_METHS``/``GENR_METHS`` that the subclass also defines is left alone,
-    so a method can be hand-written when it needs more than a plain call (ex. a permission
-    check).
+    A name in ``RETN_METHS``/``GENR_METHS`` that the subclass, or one of its bases, also
+    defines is left alone, so a method can be hand-written when it needs more than a plain
+    call (ex. a permission check). A subclass of that class inherits the hand-written
+    method.
+
+    Names in ``RETN_METHS``/``GENR_METHS`` can't start with ``_`` or be the name of a
+    ``CellApi`` method: defining such a class raises a ``TypeError``.
+
+    Static and class methods are not guarded.
     """
 
     RETN_METHS: tuple[str, ...] = ()
@@ -245,6 +273,8 @@ class RetnApi:
                 continue
             if getattr(valu, "_retn_guarded", False):
                 continue
+            if isinstance(valu, (staticmethod, classmethod)):
+                continue
             if _kind(valu) is not None:
                 setattr(cls, name, _guard(valu))
 
@@ -254,12 +284,28 @@ class RetnApi:
                 f"{cls.__name__} lists {sorted(both)} in RETN_METHS and GENR_METHS."
             )
 
+        for name in (*cls.RETN_METHS, *cls.GENR_METHS):
+            if name.startswith("_") or name in _CELLAPI_NAMES:
+                raise TypeError(
+                    f"{cls.__name__} can't list {name!r} in RETN_METHS or GENR_METHS: "
+                    "it's private or a CellApi method."
+                )
+
         for name in cls.RETN_METHS:
-            if name not in vars(cls):
+            if cls._retnWantMeth(name):
                 setattr(cls, name, _retnMeth(cls, name))
         for name in cls.GENR_METHS:
-            if name not in vars(cls):
+            if cls._retnWantMeth(name):
                 setattr(cls, name, _genrMeth(cls, name))
+
+    @classmethod
+    def _retnWantMeth(cls, name: str) -> bool:
+        """Whether to generate the ``name`` method: not if this class or a base hand-wrote it."""
+
+        for base in cls.__mro__:
+            if name in vars(base):
+                return getattr(vars(base)[name], "_retn_generated", False)
+        return True
 
     def _retnRedact(self, mesg: str) -> str:
         """Scrub secrets from an error message before it's returned. Returns it as-is by default."""
@@ -279,7 +325,8 @@ class RetnApi:
 
 # A name that is safe to use as a single path component: no separators, no leading dot
 # (which also rules out "." and ".."), and no control characters.
-_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$")
+_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}")
+_GUID_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def checkName(name, what: str = "name") -> str:
@@ -289,7 +336,7 @@ def checkName(name, what: str = "name") -> str:
     ``.``. Raises ``SvcError`` otherwise. ``what`` names the value in the error message.
     """
 
-    if not isinstance(name, str) or not _NAME_RE.match(name):
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise SvcError(
             f"Invalid {what} {name!r}: use letters, digits, '_', '.' and '-', "
             "and don't start with '.'."
@@ -303,7 +350,7 @@ def checkGuid(valu, what: str = "guid") -> str:
     Raises ``SvcError`` otherwise. ``what`` names the value in the error message.
     """
 
-    if not isinstance(valu, str) or not s_common.isguid(valu):
+    if not isinstance(valu, str) or not _GUID_RE.fullmatch(valu):
         raise SvcError(f"Invalid {what} {valu!r}: expected a 32 character hex guid.")
     return valu
 

@@ -31,8 +31,8 @@ The ``node`` module also contains some Python typing primitives for Storm Nodes.
 
 ``HttpCortex`` is a fake ``synapse.cortex.Cortex`` object that communicates over
 HTTP instead of Telepath. This object can be passed around in place of a ``Cortex``
-to support non-standard deployments that are unable use Telepath. Currently, it
-only supports the ``storm`` and ``callStorm`` methods.
+to support non-standard deployments that are unable use Telepath. It supports
+the ``storm``, ``callStorm``, ``exportStorm`` and ``addFeedData`` methods.
 
 ``hstorm`` is a submodule designed to be run as a CLI script. It starts a Storm
 CLI that uses an ``HttpCortex`` object rather than a ``synapse.cortex.Cortex``.

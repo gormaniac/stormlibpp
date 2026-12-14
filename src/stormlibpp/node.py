@@ -64,6 +64,9 @@ class ItemContainer:
 
     Supports checking if an item is "held" via the ``in`` operator.
 
+    Supports ``len``, is falsy when empty, and is equal to another container of the
+    same class (or a ``dict``) that holds the same items. Can be copied and pickled.
+
     Supports iteration of items in the underlying ``dict``. Each iteration returns
     a tuple of the item name and the item value.
 
@@ -101,6 +104,13 @@ class ItemContainer:
             yield (item, self[item])
 
     def __getattr__(self, __name):
+        # Private names are never dict methods. Looking them up in the underlying
+        # dict recurses forever when it isn't set yet, ex. while unpickling.
+        if __name.startswith("_"):
+            raise AttributeError(
+                f"'{self.__class__.__name__}' object has no attribute '{__name}'"
+            )
+
         try:
             return getattr(self.__ns, __name)
         # Rewrite the attribute error to use the current class's name.
@@ -116,7 +126,7 @@ class ItemContainer:
         orig = f"{self.__class__.__name__}("
         ret = orig
         for key, val in self:
-            ret += f"{key}={val}, "
+            ret += f"{key}={val!r}, "
         if ret != orig:
             ret = f"{ret[:-2]})"
         else:
@@ -125,6 +135,24 @@ class ItemContainer:
 
     def __setitem__(self, __name: str, __value: Any) -> None:
         self.__ns[__name] = __value
+
+    def __len__(self) -> int:
+        return len(self.__ns)
+
+    def __eq__(self, __other: object) -> bool:
+        if isinstance(__other, ItemContainer):
+            return type(self) is type(__other) and self.__ns == vars(__other)
+        if isinstance(__other, dict):
+            return self.__ns == __other
+        return NotImplemented
+
+    __hash__ = None
+
+    def __reduce__(self):
+        return (self.__class__, (), dict(self.__ns))
+
+    def __setstate__(self, __state: dict) -> None:
+        self.__ns = dict(__state)
 
 
 class Props(ItemContainer):
@@ -157,22 +185,23 @@ class StormNode:
         value: Any,
         /,
         iden: str = "",
-        tags: dict = {},
-        props: dict = {},
-        nodedata: dict = {},
-        tagprops: dict = {},
+        tags: dict | None = None,
+        props: dict | None = None,
+        nodedata: dict | None = None,
+        tagprops: dict | None = None,
         **kwargs,
     ) -> None:
         self._form = form
         self._value = value
 
-        self._tags = Tags(**tags)
-        self._props = Props(**props)
+        self._tags = Tags(**(tags or {}))
+        self._props = Props(**(props or {}))
 
         self.iden = iden
         # TODO - Should these also become ItemContainers?
-        self.nodedata = nodedata
-        self.tagprops = tagprops
+        # Copied so nodes don't share (or change) the dicts they were made from.
+        self.nodedata = dict(nodedata or {})
+        self.tagprops = dict(tagprops or {})
 
         # Not really sure if this is needed, but saving it for now.
         self._xtras = kwargs
@@ -184,7 +213,7 @@ class StormNode:
         return self._form
 
     @property
-    def value(self) -> str:
+    def value(self) -> Any:
         """The value of this StormNode."""
 
         return self._value

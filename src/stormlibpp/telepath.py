@@ -7,7 +7,7 @@ Python objects for working with Synapse Telepath endpoints.
 
 import contextlib
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from typing import Any, TypedDict
 
 import synapse.telepath as s_telepath
@@ -74,13 +74,18 @@ def genDefaultTelepathRetn(obj=TelepathRetn, /, default_data=None) -> TelepathRe
     return obj(status=True, mesg="", data=default_data)
 
 
-@contextlib.contextmanager
-def tpath_proxy_contextmanager(cortex_url: str) -> Iterator[s_telepath.Proxy]:
-    """Context manager that yields a telepath proxy object connected to cortex_url.
+@contextlib.asynccontextmanager
+async def tpath_proxy_contextmanager(cortex_url: str) -> AsyncIterator[s_telepath.Proxy]:
+    """Async context manager that yields a telepath proxy object connected to cortex_url.
 
     A shortand for::
 
         async with await s_telepath.openurl(opts.cortex) as proxy:
+            # do something with proxy
+
+    Use it with ``async with``, the proxy is closed on exit::
+
+        async with tpath_proxy_contextmanager(opts.cortex) as proxy:
             # do something with proxy
 
     A helper for ``get_cortex_obj()`` to put a Telepath-based Cortex connection
@@ -94,8 +99,9 @@ def tpath_proxy_contextmanager(cortex_url: str) -> Iterator[s_telepath.Proxy]:
 
     Yields
     -------
-    Iterator[s_telepath.Proxy]
+    s_telepath.Proxy
         A telepath proxy object connected to the given cortex_url.
     """
 
-    yield s_telepath.openurl(cortex_url)
+    async with await s_telepath.openurl(cortex_url) as proxy:
+        yield proxy
